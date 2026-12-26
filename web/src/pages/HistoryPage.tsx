@@ -35,6 +35,8 @@ import { useForegroundPolling, useLatestRequest } from '../utils/polling';
 import { accountRange, accountUpdates } from '../utils/gallery';
 import { boundedPage } from '../utils/requests';
 import { TaskProgress } from '../components/TaskProgress';
+import { useSites } from '../site-context';
+import { visibleSites } from '../utils/sites';
 
 type HistoryTab = 'tasks' | 'accounts';
 
@@ -77,7 +79,9 @@ export function HistoryPage({
   // Task filters & pagination
   const [keyword, setKeyword] = useState('');
   const [batchId, setBatchId] = useState(initialBatchId ?? '');
-  const [site, setSite] = useState<SiteKey | ''>('');
+  const sites = useSites();
+  const [showAllSites, setShowAllSites] = useState(false);
+  const [site, setSite] = useState<SiteKey>('');
   const [status, setStatus] = useState<TaskStatus | ''>('');
   const [sinceDate, setSinceDate] = useState('');
   const [untilDate, setUntilDate] = useState('');
@@ -443,15 +447,23 @@ export function HistoryPage({
               <select
                 value={site}
                 onChange={(e) => {
-                  setSite(e.target.value as SiteKey | '');
+                  setSite(e.target.value);
                   setPage(1);
                 }}
               >
                 <option value="">{t('common.all')}</option>
-                <option value="artstation">{t('site.artstation')}</option>
-                <option value="x">{t('site.x')}</option>
+                {visibleSites(sites, showAllSites, [site]).map(({ key, label }) => (
+                  <option key={key} value={key}>{label}</option>
+                ))}
               </select>
             </label>
+            {sites.some((s) => !s.default_visible) ? (
+              <label className="add-check-label">
+                <input type="checkbox" checked={showAllSites}
+                  onChange={(e) => setShowAllSites(e.target.checked)} />
+                {t('site.showAll')}
+              </label>
+            ) : null}
 
             <label className="tasks-filter-field">
               <span>{t('history.filterStatus')}</span>

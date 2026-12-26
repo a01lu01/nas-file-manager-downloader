@@ -5,7 +5,6 @@ import json
 import re
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -34,7 +33,6 @@ class Model(BaseModel):
 
 Rate = Annotated[int, Field(ge=0, le=10**12)]
 Output = Literal["folder", "cbz", "zip"]
-Site = Literal["artstation", "x"]
 Media = Literal["photo", "video", "animated_gif"]
 
 
@@ -110,42 +108,6 @@ def directory(value):
             "invalid_directory",
         )
     return value
-
-
-def identify(value):
-    value = (value or "").strip()
-    require(
-        value.startswith("https://") and not re.search(r"[\s\\\x00-\x1f]", value), "unsupported_url"
-    )
-    try:
-        u = urlsplit(value)
-    except ValueError:
-        raise Fault("unsupported_url") from None
-    host = u.netloc.lower()
-    path = u.path.rstrip("/")
-    if host in ("artstation.com", "www.artstation.com"):
-        if re.fullmatch(r"/artwork/[A-Za-z0-9_]{1,64}", path):
-            return "artstation", "project", "https://www.artstation.com" + path, None
-        if re.fullmatch(r"/[a-zA-Z0-9_-]{1,50}/albums/[0-9]{1,20}", path):
-            return "artstation", "album", "https://www.artstation.com" + path, None
-    if host in ("x.com", "www.x.com", "twitter.com", "www.twitter.com"):
-        m = re.fullmatch(r"/([A-Za-z0-9_]{1,15})(?:/media|/status/([0-9]{1,22}))?", path)
-        if m and m[1].lower() not in (
-            "home",
-            "explore",
-            "i",
-            "login",
-            "settings",
-            "search",
-            "intent",
-            "messages",
-            "notifications",
-        ):
-            name = m[1].lower()
-            if m[2]:
-                return "x", "post", f"https://x.com/{name}/status/{m[2]}", name
-            return "x", "account", f"https://x.com/{name}/media", name
-    raise Fault("unsupported_url")
 
 
 def bounds(entry):

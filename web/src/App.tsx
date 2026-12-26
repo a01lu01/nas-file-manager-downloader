@@ -27,6 +27,7 @@ import { LoginPage } from './pages/LoginPage';
 import { QueuePage } from './pages/QueuePage';
 import { SettingsPage } from './pages/SettingsPage';
 import type { PageId, SystemStatus } from './types';
+import { SiteContext } from './site-context';
 
 const LOGOUT_PENDING = 'nfm-downloader-logout-pending';
 
@@ -66,7 +67,9 @@ export function App() {
 
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
-  const [version, setVersion] = useState('0.1.0');
+  const [version, setVersion] = useState('');
+  const [siteLoadFailed, setSiteLoadFailed] = useState(false);
+  const [siteRetry, setSiteRetry] = useState(0);
 
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [connected, setConnected] = useState(false);
@@ -164,13 +167,17 @@ export function App() {
   useEffect(() => {
     if (!authenticated || page === 'queue') return;
     const controller = new AbortController();
+    setSiteLoadFailed(false);
     api.systemStatus(controller.signal).then((sys) => {
       if (!controller.signal.aborted) setSystemStatus(sys);
     }).catch(() => {
-      if (!controller.signal.aborted) setConnected(false);
+      if (!controller.signal.aborted) {
+        setConnected(false);
+        setSiteLoadFailed(true);
+      }
     });
     return () => controller.abort();
-  }, [authenticated, page]);
+  }, [authenticated, page, siteRetry]);
 
   const handleLogout = async () => {
     if (loggingOut) return;
@@ -197,6 +204,7 @@ export function App() {
   const galleryEnabled = systemStatus?.channels.gallery.enabled ?? false;
 
   return (
+    <SiteContext.Provider value={systemStatus?.sites ?? []}>
     <I18nContext.Provider value={i18nValue}>
       {checkingAuth ? (
         <div className="startup">
@@ -280,6 +288,14 @@ export function App() {
 
           <main className="workspace">
             <div className="main-content">
+              {page !== 'queue' && siteLoadFailed ? (
+                <div className="dl-banner dl-banner-warn" role="alert">
+                  <span>{i18nValue.t('site.loadFailed')}</span>
+                  <button type="button" className="button" onClick={() => setSiteRetry((n) => n + 1)}>
+                    {i18nValue.t('common.refresh')}
+                  </button>
+                </div>
+              ) : null}
               {page === 'queue' ? (
                 <QueuePage
                   systemStatus={systemStatus}
@@ -351,5 +367,6 @@ export function App() {
         </div>
       )}
     </I18nContext.Provider>
+    </SiteContext.Provider>
   );
 }

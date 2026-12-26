@@ -6,6 +6,7 @@ import type {
   CookieImportResult,
   SettingsData,
   SiteCredentialSummary,
+  SiteInfo,
   SiteKey,
   SubmitResponse,
   SystemStatus,
@@ -16,6 +17,7 @@ import type {
   TaskListResponse,
   TaskStatus,
 } from '../types';
+import { validSites } from '../utils/sites.ts';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -110,7 +112,7 @@ function validSettings(data: SettingsData) {
 }
 
 function validSystem(data: SystemStatus) {
-  return typeof data.channels?.gallery?.enabled === 'boolean' &&
+  return validSites(data.sites) && typeof data.channels?.gallery?.enabled === 'boolean' &&
     typeof data.paused === 'boolean' && typeof data.version === 'string' &&
     !!data.cooldowns && Number.isFinite(data.bytes_per_second);
 }
@@ -121,24 +123,26 @@ function validStatus(status: unknown): status is TaskStatus {
   ].includes(status);
 }
 
-function validSubmission(data: SubmitResponse, length: number, preview: boolean) {
+function validSubmission(data: SubmitResponse, length: number, sites?: readonly SiteInfo[]) {
   if (!Array.isArray(data.results) || data.results.length !== length) return false;
   return data.results.every((row, i) => {
     if (row?.row !== i + 1) return false;
     if (row.error !== undefined) return typeof row.error === 'string' && !!row.error && !row.task_id;
     if (!validStatus(row.status)) return false;
-    if (!preview) {
+    if (!sites) {
       return typeof row.task_id === 'string' && !!row.task_id &&
         typeof row.batch_id === 'string' && !!row.batch_id;
     }
-    const knownSource = row.site === 'x'
-      ? row.kind === 'post' || row.kind === 'account'
-      : row.site === 'artstation' && (row.kind === 'project' || row.kind === 'album');
-    return knownSource && (row.status === 'pending' || row.status === 'paused') &&
-      (row.auth === 'cookie' || row.auth === 'public') && typeof row.target === 'string' &&
+    const site = sites.find((s) => s.key === row.site);
+    if (!site || !row.kind || !site.kinds.includes(row.kind)) return false;
+    const validAuth = row.auth === 'cookie'
+      ? site.cookie_domains.length > 0
+      : row.auth === 'public' && !site.cookie_required.includes(row.kind);
+    return validAuth && (row.status === 'pending' || row.status === 'paused') &&
+      typeof row.target === 'string' &&
       (row.output === 'folder' || row.output === 'zip' || row.output === 'cbz') &&
       Array.isArray(row.media) && row.media.length > 0 &&
-      row.media.every((kind) => ['photo', 'animated_gif', 'video'].includes(kind));
+      row.media.every((kind) => site.media.includes(kind));
   });
 }
 
@@ -225,9 +229,9 @@ export const api = {
     });
   },
 
-  resolve(items: TaskEntryInput[]) {
+  resolve(items: TaskEntryInput[], sites: readonly SiteInfo[]) {
     return request<SubmitResponse>('/resolve', {
-      accept: (data) => validSubmission(data, items.length, true),
+      accept: (data) => validSubmission(data, items.length, sites ?? []),
       method: 'POST',
       body: { items },
     });
@@ -235,7 +239,7 @@ export const api = {
 
   submitTasks(items: TaskEntryInput[]) {
     return request<SubmitResponse>('/tasks', {
-      accept: (data) => validSubmission(data, items.length, false),
+      accept: (data) => validSubmission(data, items.length),
       method: 'POST',
       body: { items },
     });
@@ -325,14 +329,14 @@ export const api = {
   },
 
   waiting(site: SiteKey) {
-    return request<WaitingSnapshot>(`/cookies/${site}/waiting`, {
+    return request<WaitingSnapshot>(`/cookies/${encodeURIComponent(site)}/waiting`, {
       accept: (data) => !!data.token && Array.isArray(data.ids) &&
         data.ids.every((id) => typeof id === 'string') && new Set(data.ids).size === data.ids.length,
     });
   },
 
   resumeWaiting(site: SiteKey, ids: string[], token: string) {
-    return request<BatchActionResponse & { token: string }>(`/cookies/${site}/resume`, {
+    return request<BatchActionResponse & { token: string }>(`/cookies/${encodeURIComponent(site)}/resume`, {
       method: 'POST', body: { ids, token },
       accept: (data) => !!data.token && validBatch(data, ids),
     });
@@ -354,14 +358,14 @@ export const api = {
   },
 
   checkCookie(site: SiteKey) {
-    return request<CookieCheckResult>(`/cookies/${site}/check`, {
+    return request<CookieCheckResult>(`/cookies/${encodeURIComponent(site)}/check`, {
       accept: (data) => typeof data.invalid === 'boolean' && Number.isInteger(data.valid_entries),
       method: 'POST',
     });
   },
 
   deleteCookie(site: SiteKey, confirmCount: number) {
-    return request<CookieImportResult>(`/cookies/${site}?confirm_count=${confirmCount}`, {
+    return request<CookieImportResult>(`/cookies/${encodeURIComponent(site)}?confirm_count=${confirmCount}`, {
       method: 'DELETE', accept: (data) => data.site === site && data.imported === false,
     });
   },

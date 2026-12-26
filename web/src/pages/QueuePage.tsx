@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { TaskProgress } from '../components/TaskProgress';
+import { siteName } from '../utils/sites';
 import { boundedPage } from '../utils/requests';
 import { api, ApiError } from '../api/client';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -244,9 +245,9 @@ export function QueuePage({
     const entries = Object.entries(systemStatus.cooldowns).filter(([, until]) => until > nowSec);
     if (entries.length === 0) return '';
     return entries
-      .map(([site, until]) => `${t(`site.${site as 'x' | 'artstation'}`)} (${formatCountdown(until, nowSec)})`)
+      .map(([site, until]) => `${siteName(systemStatus.sites, site)} (${formatCountdown(until, nowSec)})`)
       .join(' · ');
-  }, [systemStatus, nowSec, t]);
+  }, [systemStatus, nowSec]);
 
   const renderProgress = (task: TaskSummary) => <TaskProgress task={task} live={connected} />;
 

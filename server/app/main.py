@@ -18,11 +18,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import Field
 
-from . import credentials, queue, scheduler, storage, web
+from . import credentials, queue, scheduler, sites, storage, web
 from .db import Store, settings, task_row
-from .models import Fault, Model, Settings, Site, digest, require
+from .models import Fault, Model, Settings, digest, require
+from .sites import SiteKey
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 ENGINE_VERSION = version("gallery-dl")
 STATUSES = (*queue.ACTIVE, "paused", *queue.TERMINAL)
 SESSION = "nfm_session"
@@ -143,6 +144,7 @@ def system(db, store):
     return {
         "version": VERSION,
         "engine_versions": {"gallery-dl": ENGINE_VERSION},
+        "sites": [site.metadata() for site in sites.REGISTRY.values()],
         "channels": channels,
         "paused": bool(flags["global_pause"]),
         "free_bytes": free,
@@ -306,7 +308,7 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
     def tasks(
         batch_id: str | None = None,
         account_id: int | None = None,
-        site: Site | None = None,
+        site: SiteKey | None = None,
         status: str | None = None,
         keyword: str = "",
         channel: Literal["gallery"] = "gallery",
@@ -496,12 +498,12 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
             ]
 
     @app.get("/api/cookies/{site}/waiting")
-    def waiting(site: Site):
+    def waiting(site: SiteKey):
         with store.connection() as db:
             return waiting_snapshot(db, site)
 
     @app.post("/api/cookies/{site}/resume")
-    def resume_waiting(site: Site, body: ResumeWaiting):
+    def resume_waiting(site: SiteKey, body: ResumeWaiting):
         # Under the writer lock, match both the exact waiting set and the credential
         # revision. Never resume a task that was manually paused after confirmation.
         with store.connection(True) as db:
@@ -522,7 +524,7 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
             return {"results": results, "token": waiting_snapshot(db, site)["token"]}
 
     @app.post("/api/cookies/import")
-    async def upload(request: Request, site: Site, confirm_count: int | None = None):
+    async def upload(request: Request, site: SiteKey, confirm_count: int | None = None):
         if request.headers.get("content-type", "").startswith("multipart/form-data"):
             async with request.form(max_files=1, max_fields=1) as form:
                 f = form.get("file")
@@ -533,7 +535,7 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
         return await asyncio.to_thread(credentials.replace, store, site, raw, confirm_count)
 
     @app.post("/api/cookies/{site}/check")
-    def check(site: Site):
+    def check(site: SiteKey):
         with store.connection() as db:
             cred = credentials.get(db, site)
             require(cred, "no_credential", 404)
@@ -544,7 +546,7 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
             }
 
     @app.delete("/api/cookies/{site}")
-    def remove(site: Site, confirm_count: int):
+    def remove(site: SiteKey, confirm_count: int):
         return credentials.replace(store, site, None, confirm_count)
 
     web.mount_web(app, web_dist)

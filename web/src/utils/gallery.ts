@@ -54,7 +54,7 @@ export function createDraft(
     site: result.site,
     resolved: result,
     dirty: false,
-    auth: result.auth ?? (result.kind === 'account' ? 'cookie' : 'public'),
+    auth: result.auth ?? 'public',
     mode: 'all',
     start: '',
     end: '',
@@ -85,7 +85,7 @@ export function entryFor(row: DraftRow): TaskEntryInput {
   }
   return {
     ...entry,
-    auth: 'cookie',
+    auth: row.auth,
     mode: row.mode,
     timezone: row.timezone,
     media: row.media,

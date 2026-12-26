@@ -6,6 +6,7 @@ import { ConfirmModal } from '../components/ConfirmModal';
 import { ErrorMessage, NoticeBanner } from '../components/Controls';
 import { useLatestRequest } from '../utils/polling';
 import { useI18n } from '../i18n';
+import { visibleSites } from '../utils/sites';
 import type { OutputFormat, SettingsData, SystemStatus } from '../types';
 import {
   bpsToInput,
@@ -257,7 +258,11 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
           <div className="settings-toggle-row">
             <div className="settings-toggle-meta">
               <strong>{t('settings.galleryChannel')}</strong>
-              <span className="muted">{t('settings.galleryChannelHint')}</span>
+              <span className="muted">
+                {visibleSites(systemStatus?.sites ?? []).map((site) =>
+                  site.label + ' (' + site.kinds.map((kind) => t(`kind.${kind}`)).join(' / ') + ')'
+                ).join(' · ')}
+              </span>
             </div>
             <label className="add-check-label">
               <input
@@ -437,7 +442,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
           <div className="cred-meta-grid">
             <div className="cred-meta-item">
               <span>{t('settings.downloaderVersion')}</span>
-              <strong>v{systemStatus?.version ?? '0.1.0'}</strong>
+              <strong>{systemStatus ? 'v' + systemStatus.version : t('common.unknown')}</strong>
             </div>
             <div className="cred-meta-item">
               <span>{t('settings.engineVersion')}</span>

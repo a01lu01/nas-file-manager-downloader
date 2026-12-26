@@ -6,9 +6,9 @@ import uuid
 
 from pydantic import ValidationError
 
-from . import credentials
+from . import credentials, sites
 from .db import event, hold_site, paused, settings, task_row, transition
-from .models import Entry, Fault, bounds, digest, directory, identify, require
+from .models import Entry, Fault, bounds, digest, directory, require
 from .storage import check_disk
 
 ACTIVE = ("pending", "running", "cooling_down")
@@ -37,21 +37,24 @@ def normalize(db, entry, cfg):
         )
         entry = entry.model_copy(
             update={
-                "url": f"https://x.com/{source['handle']}/media",
+                "url": sites.historical_url(source["handle"]),
                 "auth": "cookie",
                 "media": json.loads(source["media"]),
                 "target_subdir": source["target"],
             }
         )
-    site, kind, url, name = identify(entry.url)
+    definition, kind, url, name = sites.identify(entry.url)
+    site = definition.key
     require(entry.mode == "all" or kind == "account", "invalid_mode")
     start, end = bounds(entry)
     require(start is None or start < time.time(), "future_range")
     if entry.mode == "incremental":
         require(source and source["checked"] is not None, "full_scan_required")
         start = source["checked"]
-    auth = entry.auth or ("cookie" if kind == "account" else "public")
-    require(auth == "cookie" or kind != "account", "cookie_required")
+    needs_auth = kind in definition.cookie_required
+    auth = entry.auth or ("cookie" if needs_auth else "public")
+    require(auth == "cookie" or not needs_auth, "cookie_required")
+    require(auth == "public" or definition.transport.cookies, "cookie_unsupported")
     cred = credentials.get(db, site) if auth == "cookie" else None
     if cred and cred["invalid"]:
         cred = None
@@ -59,13 +62,8 @@ def normalize(db, entry, cfg):
         require(cred["scope"] == source["scope"], "different_identity")
     output = entry.output_format or ("folder" if kind == "account" else cfg.output_format)
     require(kind != "account" or output == "folder", "account_folder_only")
-    media = sorted(
-        set(
-            entry.media
-            or (["photo"] if site == "artstation" else ["photo", "animated_gif", "video"])
-        )
-    )
-    require(site == "x" or media == ["photo"], "unsupported_media")
+    media = sorted(set(entry.media or definition.media))
+    require(set(media).issubset(definition.media), "unsupported_media")
     return {
         "site": site,
         "kind": kind,

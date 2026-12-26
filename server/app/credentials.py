@@ -4,13 +4,12 @@ import os
 import re
 import time
 import uuid
-from urllib.parse import unquote
 
+from . import sites
 from .db import hold_site
 from .models import Fault, digest, require
 
 MAX_SIZE = 512 * 1024
-HOSTS = {"x": {"x.com", "api.x.com"}, "artstation": {"www.artstation.com", "artstation.com"}}
 
 
 def earliest_expiry(jar):
@@ -18,6 +17,8 @@ def earliest_expiry(jar):
 
 
 def parse(site, raw, *, as_of=None):
+    allowed = sites.get(site).transport.cookies
+    require(allowed, "cookie_unsupported")
     if as_of is None:
         as_of = time.time()
     require(len(raw) <= MAX_SIZE, "file_too_large", 413)
@@ -33,7 +34,7 @@ def parse(site, raw, *, as_of=None):
         require(len(parts) == 7, "invalid_cookie_file")
         domain, sub, path, secure, expiry, name, value = parts
         domain = domain.lower()
-        require(domain.removeprefix(".") in HOSTS[site], "unrelated_domain")
+        require(domain.removeprefix(".") in allowed, "unrelated_domain")
         require(
             sub in ("TRUE", "FALSE")
             and domain.startswith(".") == (sub == "TRUE")
@@ -51,14 +52,10 @@ def parse(site, raw, *, as_of=None):
 
 
 def scope(site, jar, revision):
-    if site == "x":
-        for domain, path, name, value, _ in jar:
-            if domain in (".x.com", "x.com") and path == "/" and name == "twid":
-                m = re.fullmatch(r"u=([0-9]+)", unquote(value).strip('"'))
-                if m:
-                    return digest([site, m[1]])
+    identity = sites.get(site).identity
+    user = identity(jar) if identity else None
     # No reliable login identifier. Never join histories across unknown identities.
-    return revision
+    return digest([site, user]) if user is not None else revision
 
 
 def get(db, site):

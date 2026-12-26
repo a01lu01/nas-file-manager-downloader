@@ -16,9 +16,8 @@ import { Modal } from '../components/Modal';
 import { useI18n } from '../i18n';
 import type { SiteCredentialSummary, SiteKey } from '../types';
 import { formatBytes, formatTimestamp } from '../utils/format';
-
-const SUPPORTED_SITES: SiteKey[] = ['artstation', 'x'];
-const MAX_COOKIE_BYTES = 512 * 1024;
+import { useSites } from '../site-context';
+import { detectCookieSite, siteName, visibleSites } from '../utils/sites';
 
 interface CredentialsPageProps {
   galleryEnabled: boolean;
@@ -26,6 +25,8 @@ interface CredentialsPageProps {
 
 export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
   const { lang, t, tCode } = useI18n();
+  const sites = useSites().filter((s) => s.cookie_domains.length);
+  const [showAllSites, setShowAllSites] = useState(false);
   const [items, setItems] = useState<SiteCredentialSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -33,8 +34,11 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
   const [notice, setNotice] = useState<string | null>(null);
 
   // Upload modal state
+  // null closes the modal. An empty key enables local detection across all sites.
   const [uploadSite, setUploadSite] = useState<SiteKey | null>(null);
-  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [selection, setSelection] = useState<{ file: File; site: SiteKey } | null>(null);
+  const [detecting, setDetecting] = useState(false);
+  const readId = useRef(0);
   const [uploadErr, setUploadErr] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -65,45 +69,42 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
     bySite.set(item.site, item);
   }
 
-  const openUpload = (site: SiteKey) => {
+  const openUpload = (site: SiteKey | null) => {
+    readId.current += 1;
     setUploadSite(site);
-    setUploadFile(null);
+    setSelection(null);
+    setDetecting(false);
+    setIsDragging(false);
     setUploadErr(null);
   };
 
-  const selectFile = (file: File | null) => {
+  const selectFile = async (file: File | null) => {
+    if (busy || !file || uploadSite === null) return;
+    const id = ++readId.current;
+    setSelection(null);
     setUploadErr(null);
-    if (!file) {
-      setUploadFile(null);
-      return;
-    }
-    if (file.size > MAX_COOKIE_BYTES) {
-      setUploadErr(t('cred.uploadFileTooLarge'));
-      setUploadFile(null);
-      return;
-    }
-    setUploadFile(file);
+    setDetecting(true);
+    const result = await detectCookieSite(file, sites, uploadSite);
+    if (readId.current !== id) return;
+    setDetecting(false);
+    if (result.site) setSelection({ site: result.site, file });
+    else setUploadErr(tCode(result.error));
   };
 
   const submitUpload = async () => {
-    if (!uploadSite || !uploadFile || busy) return;
+    if (!selection || busy || detecting) return;
     setBusy(true);
     setUploadErr(null);
     try {
-      const existing = bySite.get(uploadSite);
-      const res = await api.importCookie(
-        uploadSite,
-        uploadFile,
-        existing ? existing.affected : undefined
-      );
+      const { site, file } = selection;
+      const res = await api.importCookie(site, file, bySite.get(site)?.affected);
       setNotice(
         t('cred.importSuccess', {
-          site: t(`site.${uploadSite}`),
+          site: siteName(sites, site),
           affected: res.affected,
         })
       );
-      setUploadSite(null);
-      setUploadFile(null);
+      openUpload(null);
       await fetchCookies();
     } catch (err) {
       setUploadErr(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
@@ -122,14 +123,14 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
       if (res.invalid) {
         setError(
           t('cred.checkInvalid', {
-            site: t(`site.${site}`),
+            site: siteName(sites, site),
             entries: res.valid_entries,
           })
         );
       } else {
         setNotice(
           t('cred.checkSuccess', {
-            site: t(`site.${site}`),
+            site: siteName(sites, site),
             entries: res.valid_entries,
           })
         );
@@ -148,7 +149,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
     setError(null);
     try {
       await api.deleteCookie(removeTarget.site, removeTarget.affected);
-      setNotice(t('cred.removeSuccess', { site: t(`site.${removeTarget.site}`) }));
+      setNotice(t('cred.removeSuccess', { site: siteName(sites, removeTarget.site) }));
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
@@ -194,30 +195,42 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
     setBusy(false);
   };
 
-  const uploadExisting = uploadSite ? bySite.get(uploadSite) : undefined;
+  const uploadKey = selection?.site || uploadSite;
+  const uploadExisting = uploadKey ? bySite.get(uploadKey) : undefined;
+  const cards = visibleSites(sites, showAllSites, [...bySite.keys()]);
 
   return (
     <div className="tasks-page">
       <div className="page-heading">
         <h1>{t('cred.title')}</h1>
-        <button
-          type="button"
-          className="button"
-          onClick={() => void fetchCookies()}
-          disabled={loading || busy}
-        >
-          <RefreshCw size={14} className={loading ? 'spin' : undefined} aria-hidden="true" />
-          {t('common.refresh')}
-        </button>
+        <div className="page-heading-actions">
+          <button type="button" className="primary"
+            onClick={() => openUpload('')} disabled={!sites.length || loading || busy}>
+            <Upload size={14} aria-hidden="true" />
+            {t('cred.autoImport')}
+          </button>
+          <button type="button" className="button"
+            onClick={() => void fetchCookies()} disabled={loading || busy}>
+            <RefreshCw size={14} className={loading ? 'spin' : undefined} aria-hidden="true" />
+            {t('common.refresh')}
+          </button>
+        </div>
       </div>
 
+      {sites.some((s) => !s.default_visible && !bySite.has(s.key)) ? (
+        <label className="add-check-label">
+          <input type="checkbox" checked={showAllSites}
+            onChange={(e) => setShowAllSites(e.target.checked)} />
+          {t('site.showAll')}
+        </label>
+      ) : null}
       <p className="muted">{t('cred.desc')}</p>
 
       <ErrorMessage message={error} onDismiss={() => setError(null)} />
       <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
 
       <div className="cred-grid">
-        {SUPPORTED_SITES.map((site) => {
+        {cards.map(({ key: site }) => {
           const info = bySite.get(site);
           const statusEl = !info ? (
             <span className="status">{t('cred.statusEmpty')}</span>
@@ -234,14 +247,14 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
               <div className="cred-card-head">
                 <div className="cred-card-title">
                   <KeyRound size={18} aria-hidden="true" />
-                  <h2>{t(`site.${site}`)}</h2>
+                  <h2>{siteName(sites, site)}</h2>
                   {statusEl}
                 </div>
                 <div className="cred-actions">
                   <button
                     type="button"
                     className="primary"
-                    disabled={busy}
+                    disabled={busy || loading}
                     onClick={() => openUpload(site)}
                   >
                     <Upload size={14} aria-hidden="true" />
@@ -315,7 +328,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
                         <ShieldAlert size={17} aria-hidden="true" />
                         <span>
                           {t('cred.restoreConfirmDesc', {
-                            site: t(`site.${site}`),
+                            site: siteName(sites, site),
                             count: info.waiting_auth,
                           })}
                         </span>
@@ -341,20 +354,20 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
       <Modal
         open={uploadSite !== null}
         title={
-          uploadSite
+          uploadKey
             ? t('cred.uploadTitle', {
                 action: uploadExisting ? t('cred.replaceBtn') : t('cred.importBtn'),
-                site: t(`site.${uploadSite}`),
+                site: siteName(sites, uploadKey),
               })
-            : ''
+            : t('cred.autoImport')
         }
-        onClose={() => !busy && setUploadSite(null)}
+        onClose={() => !busy && openUpload(null)}
         footer={
           <>
             <button
               type="button"
               className="button"
-              onClick={() => setUploadSite(null)}
+              onClick={() => openUpload(null)}
               disabled={busy}
             >
               {t('common.cancel')}
@@ -362,7 +375,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
             <button
               type="button"
               className="primary"
-              disabled={busy || !uploadFile}
+              disabled={busy || detecting || !selection}
               onClick={() => void submitUpload()}
             >
               {busy ? t('common.saving') : t('common.confirm')}
@@ -371,6 +384,11 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
         }
       >
         <ErrorMessage message={uploadErr} onDismiss={() => setUploadErr(null)} />
+        <p className="muted" role="status">
+          {detecting ? t('common.loading') : selection
+            ? t('cred.detected', { site: siteName(sites, selection.site) })
+            : t('cred.detectHint')}
+        </p>
 
         {uploadExisting && uploadExisting.affected > 0 ? (
           <div className="dl-banner dl-banner-warn" style={{ marginBottom: 14 }}>
@@ -394,7 +412,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
             e.preventDefault();
             setIsDragging(false);
             const dropped = e.dataTransfer.files?.[0] ?? null;
-            selectFile(dropped);
+            void selectFile(dropped);
           }}
         >
           <Upload size={22} aria-hidden="true" />
@@ -404,7 +422,10 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
             type="file"
             accept=".txt,text/plain"
             style={{ display: 'none' }}
-            onChange={(e) => selectFile(e.target.files?.[0] ?? null)}
+            onChange={(e) => {
+              void selectFile(e.target.files?.[0] ?? null);
+              e.target.value = '';
+            }}
           />
           <button
             type="button"
@@ -414,11 +435,11 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
           >
             {t('cred.uploadChooseFile')}
           </button>
-          {uploadFile ? (
+          {selection ? (
             <strong style={{ fontSize: 13 }}>
               {t('cred.uploadSelectedFile', {
-                name: uploadFile.name,
-                size: formatBytes(uploadFile.size),
+                name: selection.file.name,
+                size: formatBytes(selection.file.size),
               })}
             </strong>
           ) : null}
@@ -429,7 +450,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
         open={removeTarget !== null}
         title={
           removeTarget
-            ? t('cred.removeConfirmTitle', { site: t(`site.${removeTarget.site}`) })
+            ? t('cred.removeConfirmTitle', { site: siteName(sites, removeTarget.site) })
             : ''
         }
         description={
@@ -448,7 +469,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
         open={restoreTarget !== null}
         title={
           restoreTarget
-            ? t('cred.restoreConfirmTitle', { site: t(`site.${restoreTarget.site}`) })
+            ? t('cred.restoreConfirmTitle', { site: siteName(sites, restoreTarget.site) })
             : ''
         }
         description={
