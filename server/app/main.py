@@ -9,6 +9,7 @@ import shutil
 import time
 from collections import deque
 from contextlib import asynccontextmanager
+from importlib.metadata import version
 from pathlib import Path
 from typing import Literal
 
@@ -17,10 +18,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import Field
 
-from . import credentials, queue, scheduler, storage
+from . import credentials, queue, scheduler, storage, web
 from .db import Store, settings, task_row
 from .models import Fault, Model, Settings, Site, require
 
+VERSION = "0.1.0"
+ENGINE_VERSION = version("gallery-dl")
+STATUSES = (*queue.ACTIVE, "paused", *queue.TERMINAL)
 SESSION = "nfm_session"
 TTL = 12 * 3600
 PUBLIC = {"/api/health", "/api/auth/status", "/api/auth/login"}
@@ -59,6 +63,7 @@ def task_view(db, t):
             "created",
             "updated",
             "site",
+            "url",
             "kind",
             "handle",
             "mode",
@@ -114,6 +119,8 @@ def system(db, store):
             "bytes_per_second": speed if key == "gallery" else 0,
         }
     return {
+        "version": VERSION,
+        "engine_versions": {"gallery-dl": ENGINE_VERSION},
         "channels": channels,
         "paused": bool(flags["global_pause"]),
         "free_bytes": free,
@@ -125,7 +132,7 @@ def system(db, store):
     }
 
 
-def create_app(store=None, run_scheduler=True):
+def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
     store = store or Store()
     sessions = {}
     failures = deque(maxlen=10)
@@ -156,13 +163,21 @@ def create_app(store=None, run_scheduler=True):
                     await loop
                 sessions.clear()
 
-    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(
+        version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+    )
 
     @app.middleware("http")
     async def security(request: Request, call_next):
+        path = request.scope["path"]
+        if not web.is_api(path):
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "no-cache"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            return response
         logged_in = sessions.get(request.cookies.get(SESSION), 0) > time.monotonic()
         request.state.logged_in = logged_in
-        if request.url.path not in PUBLIC and not logged_in:
+        if path not in PUBLIC and not logged_in:
             return JSONResponse({"error": "unauthorized"}, 401)
         if request.method not in ("GET", "HEAD"):
             actual = request.headers.get("origin")
@@ -193,7 +208,7 @@ def create_app(store=None, run_scheduler=True):
 
     @app.get("/api/auth/status")
     async def status(request: Request):
-        return {"authenticated": request.state.logged_in}
+        return {"authenticated": request.state.logged_in, "version": VERSION}
 
     @app.post("/api/auth/login")
     async def login(body: Login, response: Response, request: Request):
@@ -229,6 +244,9 @@ def create_app(store=None, run_scheduler=True):
 
     @app.put("/api/settings")
     def write_settings(body: Settings):
+        if body.default_target_subdir:
+            target = storage.safe(store, Path("galleries") / body.default_target_subdir)
+            require(not target.exists() or target.is_dir(), "invalid_directory")
         with store.connection(True) as db:
             db.execute("UPDATE settings SET config=?", (body.model_dump_json(),))
             queue.sync_controls(db)
@@ -270,11 +288,15 @@ def create_app(store=None, run_scheduler=True):
     ):
         clauses = ["1"]
         params = []
+        if status is not None:
+            selected = {value.strip() for value in status.split(",")}
+            require(selected.issubset(STATUSES), "invalid_status", 422)
+            clauses.append("status IN (" + ",".join("?" for _ in selected) + ")")
+            params.extend(sorted(selected))
         for column, value in (
             ("batch_id=?", batch_id),
             ("account_id=?", account_id),
             ("site=?", site),
-            ("status=?", status),
             ("created>=?", since),
             ("created<?", until),
             ("instr(lower(url),lower(?))>0", keyword),
@@ -288,7 +310,14 @@ def create_app(store=None, run_scheduler=True):
             items = db.execute(
                 "SELECT *" + sql + " ORDER BY rowid DESC LIMIT ? OFFSET ?", (*params, limit, offset)
             )
-            return {"total": total, "items": [task_view(db, t) for t in items]}
+            # Badges describe the whole queue, independent of the page and filters.
+            counts = dict.fromkeys(STATUSES, 0)
+            counts.update(db.execute("SELECT status,count(*) FROM tasks GROUP BY status"))
+            return {
+                "total": total,
+                "status_counts": counts,
+                "items": [task_view(db, t) for t in items],
+            }
 
     @app.get("/api/tasks/{tid}")
     def detail(tid: str, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
@@ -363,13 +392,40 @@ def create_app(store=None, run_scheduler=True):
     @app.get("/api/gallery/accounts")
     def accounts():
         with store.connection() as db:
-            return [
-                dict(r) | {"media": json.loads(r["media"])}
-                for r in db.execute("""SELECT
-                a.id,a.handle,a.author,a.target,a.media,a.checked AS last_success_until,
-                (SELECT count(*) FROM tasks WHERE account_id=a.id AND status NOT IN ('completed','cancelled')) AS unfinished
-                FROM account_sources a ORDER BY handle""")
-            ]
+            # Keep the last scan visible while the next task is only queued. Prioritize
+            # the active task over older failures, which cannot be retried concurrently.
+            records = db.execute("""
+                WITH unfinished AS (
+                    SELECT id, account_id, generation,
+                           count(*) OVER source AS remaining,
+                           row_number() OVER (source ORDER BY status='failed', rowid DESC) AS priority
+                    FROM tasks
+                    WHERE account_id IS NOT NULL AND status NOT IN ('completed','cancelled')
+                    WINDOW source AS (PARTITION BY account_id,generation)
+                )
+                SELECT a.id,a.handle,a.author,a.target,a.media,a.checked AS last_success_until,
+                       coalesce(u.remaining,0) AS unfinished, u.id AS unfinished_task_id,
+                       count(*) FILTER (WHERE i.state='published') AS saved,
+                       count(*) FILTER (WHERE i.state='skipped') AS existing,
+                       count(*) FILTER (WHERE i.state='failed') AS failed
+                FROM account_sources a
+                LEFT JOIN unfinished u ON u.account_id=a.id AND u.generation=a.generation
+                    AND u.priority=1
+                LEFT JOIN task_items i ON i.task=(
+                    SELECT t.id FROM tasks t WHERE t.account_id=a.id AND t.generation=a.generation
+                        AND t.phase!='queued' ORDER BY t.rowid DESC LIMIT 1
+                )
+                GROUP BY a.id ORDER BY a.handle,a.id
+            """)
+            result = []
+            for record in records:
+                entry = dict(record)
+                entry["media"] = json.loads(entry["media"])
+                entry["latest_counts"] = {
+                    key: entry.pop(key) for key in ("saved", "existing", "failed")
+                }
+                result.append(entry)
+            return result
 
     @app.post("/api/gallery/accounts/{aid}/reset")
     def reset(aid: int, body: Reset):
@@ -398,10 +454,17 @@ def create_app(store=None, run_scheduler=True):
         with store.connection() as db:
             return [
                 dict(r)
-                for r in db.execute("""SELECT site,entries,updated,invalid,
-                (SELECT count(*) FROM tasks t WHERE t.site=c.site AND t.auth='cookie'
-                AND status IN ('running','pending','paused','cooling_down')) AS affected
-                FROM site_credentials c""")
+                for r in db.execute("""
+                    SELECT c.site,c.entries,c.updated,c.invalid,c.earliest_expiry,c.last_verified,
+                           count(t.id) AS affected,
+                           count(t.id) FILTER (WHERE t.status='paused' AND t.reason IN
+                              ('credential_required','credential_invalid','credential_changed',
+                               'credential_unavailable')) AS waiting_auth
+                    FROM site_credentials c
+                    LEFT JOIN tasks t ON t.site=c.site AND t.auth='cookie'
+                        AND t.status IN ('running','pending','paused','cooling_down')
+                    GROUP BY c.site ORDER BY c.site
+                """)
             ]
 
     @app.post("/api/cookies/import")
@@ -430,6 +493,7 @@ def create_app(store=None, run_scheduler=True):
     def remove(site: Site, confirm_count: int):
         return credentials.replace(store, site, None, confirm_count)
 
+    web.mount_web(app, web_dist)
     return app
 
 

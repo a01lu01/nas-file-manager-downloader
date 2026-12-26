@@ -13,7 +13,13 @@ MAX_SIZE = 512 * 1024
 HOSTS = {"x": {"x.com", "api.x.com"}, "artstation": {"www.artstation.com", "artstation.com"}}
 
 
-def parse(site, raw):
+def earliest_expiry(jar):
+    return min((expires for *_, expires in jar if expires), default=None)
+
+
+def parse(site, raw, *, as_of=None):
+    if as_of is None:
+        as_of = time.time()
     require(len(raw) <= MAX_SIZE, "file_too_large", 413)
     try:
         lines = raw.decode("utf-8-sig").splitlines()
@@ -38,7 +44,7 @@ def parse(site, raw):
             and re.fullmatch(r"[!-:<>-~]*", value),
             "invalid_cookie_file",
         )
-        if not int(expiry) or int(expiry) > time.time():
+        if not int(expiry) or int(expiry) > as_of:
             jar.append((domain, path, name, value, int(expiry)))
     require(jar, "cookie_expired")
     return jar
@@ -59,13 +65,13 @@ def get(db, site):
     return db.execute("SELECT * FROM site_credentials WHERE site=?", (site,)).fetchone()
 
 
-def load(store, site, revision):
+def load(store, site, revision, *, as_of=None):
     path = store.cookies / (revision + ".txt")
     try:
         require(
             not path.is_symlink() and path.stat().st_mode & 0o077 == 0, "credential_unavailable"
         )
-        return parse(site, path.read_bytes())
+        return parse(site, path.read_bytes(), as_of=as_of)
     except (OSError, Fault):
         raise Fault("credential_unavailable") from None
 
@@ -90,8 +96,17 @@ def replace(store, site, raw, confirm):
                 f.flush()
                 os.fsync(f.fileno())
             db.execute(
-                "INSERT OR REPLACE INTO site_credentials VALUES(?,?,?,?,?,0)",
-                (site, revision, scope(site, jar, revision), len(jar), time.time()),
+                """INSERT OR REPLACE INTO site_credentials
+                   (site,revision,scope,entries,updated,earliest_expiry)
+                   VALUES(?,?,?,?,?,?)""",
+                (
+                    site,
+                    revision,
+                    scope(site, jar, revision),
+                    len(jar),
+                    time.time(),
+                    earliest_expiry(jar),
+                ),
             )
         else:
             db.execute("DELETE FROM site_credentials WHERE site=?", (site,))

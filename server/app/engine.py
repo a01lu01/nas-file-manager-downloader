@@ -94,6 +94,7 @@ class Adapter(requests.adapters.HTTPAdapter):
         self.job = job
         self.jar = jar
         self.media = media
+        self.cookie_response_at = None
 
     def send(self, request, **options):
         site = self.job.task["site"]
@@ -149,6 +150,8 @@ class Adapter(requests.adapters.HTTPAdapter):
                     buf.extend(chunk)
                     require(len(buf) <= limit, "metadata_too_large")
                 response._content = bytes(buf)
+                if self.jar and request.headers.get("Cookie"):
+                    self.cookie_response_at = time.time()
             return response
         except Exception:
             response.close()
@@ -240,7 +243,8 @@ class Gallery:
             with requests.Session() as session:
                 session.trust_env = False
                 session.adapters.pop("http://")
-                session.mount("https://", Adapter(self.job, self.jar, False))
+                metadata = Adapter(self.job, self.jar, False)
+                session.mount("https://", metadata)
                 extr.session = session
                 if x:
                     for d, p, n, v, _ in self.jar:
@@ -258,6 +262,14 @@ class Gallery:
                 else:
                     yield from self.artstation(extr)
                 require(not self.warnings.failed, "incomplete_scan")
+                # A local file check, an anonymous response or a login page is not evidence.
+                if self.completed and metadata.cookie_response_at is not None:
+                    with self.job.tx() as db:
+                        db.execute(
+                            """UPDATE site_credentials SET last_verified=?
+                                      WHERE site=? AND revision=? AND invalid=0""",
+                            (metadata.cookie_response_at, self.task["site"], self.task["revision"]),
+                        )
         finally:
             extr.log.removeHandler(self.warnings)
             self.media.close()

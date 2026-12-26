@@ -10,6 +10,7 @@ import unittest
 import zipfile
 from contextlib import ExitStack
 from datetime import UTC, datetime
+from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import patch
 
@@ -331,7 +332,10 @@ class Backend(unittest.TestCase):
         self.assertEqual(self.info(tid)["reason"], "low_space")
 
     def test_real_artstation_extractor(self):
+        raw = b".artstation.com\tTRUE\t/\tTRUE\t0\tfixture\tlocal-only"
+        self.api.post("/api/cookies/import?site=artstation", content=raw)
         self.add()
+        self.add("with-cookie", auth="cookie")
 
         def fake(adapter, request, **options):
             if "/projects/" in request.url:
@@ -353,11 +357,17 @@ class Backend(unittest.TestCase):
                 )
             if "/users/" in request.url:
                 return response({"username": "demo"})
+            self.assertNotIn("Cookie", request.headers)
             self.assertEqual(request.url.split("?")[0], "https://cdna.artstation.com/asset.png")
             return response(png())
 
         with patch.object(requests.adapters.HTTPAdapter, "send", fake):
             info = self.run_job()
+            self.assertIsNone(self.api.get("/api/cookies").json()[0]["last_verified"])
+            self.run_job()
+        self.assertGreater(self.api.get("/api/cookies").json()[0]["last_verified"], 0)
+        self.api.post("/api/cookies/import?site=artstation&confirm_count=0", content=raw)
+        self.assertIsNone(self.api.get("/api/cookies").json()[0]["last_verified"])
         self.assertEqual(info["counts"], {"published": 1})
         self.assertTrue((self.store.root / "galleries/artstation/One/0001_1.png").exists())
 
@@ -624,6 +634,231 @@ class Backend(unittest.TestCase):
             result = self.run_job()
             self.assertEqual(result["counts"], {"published": 2})
             self.assertEqual(result["pages"], 2)
+
+    def test_task_rows_statuses_and_global_badges(self):
+        a = self.add(url=PROJECT + "?token=redact#private")
+        b = self.add("b", "https://twitter.com/Name/status/12345?tracking=test")
+        c = self.add("c", "https://artstation.com/demo/albums/123/")
+        self.act(c, "cancel")
+        self.act(b, "pause")
+        single = self.api.get("/api/tasks?status=pending").json()
+        self.assertEqual(single["total"], 1)
+        self.assertEqual(single["items"][0]["url"], PROJECT)
+        self.assertEqual(self.info(a)["url"], PROJECT)
+        self.assertEqual(self.info(b)["url"], "https://x.com/name/status/12345")
+        data = self.api.get("/api/tasks?status=running,pending,cooling_down,paused&limit=1").json()
+        self.assertEqual((data["total"], len(data["items"])), (2, 1))
+        counts = {
+            "pending": 1,
+            "running": 0,
+            "paused": 1,
+            "cooling_down": 0,
+            "failed": 0,
+            "cancelled": 1,
+            "completed": 0,
+        }
+        self.assertEqual(data["status_counts"], counts)
+        other = self.api.get("/api/tasks?site=x&status=paused,paused&offset=1").json()
+        self.assertEqual(other, {"total": 1, "items": [], "status_counts": counts})
+        self.assertEqual(self.api.get("/api/tasks?status=pending,bad").status_code, 422)
+
+    def test_default_directory_precedence_and_validation(self):
+        self.assertEqual(self.api.get("/api/settings").json()["default_target_subdir"], "")
+        self.configure(default_target_subdir="NAS/画廊")
+        self.assertEqual(
+            self.api.post("/api/resolve", json={"url": PROJECT}).json()["results"][0]["target"],
+            "NAS/画廊",
+        )
+        self.cookie()
+        tid = self.add(url=PROFILE)
+        self.run_job(Source(asset(1)))
+        self.assertEqual(self.info(tid)["target"], "NAS/画廊")
+        self.configure(default_target_subdir="Later")
+        aid = self.accounts()[0]["id"]
+        again = self.add("again", None, mode="incremental", account_id=aid)
+        self.assertEqual(self.info(again)["target"], "NAS/画廊")
+        self.assertEqual(self.info(self.add("root", target_subdir=""))["target"], "")
+        self.assertEqual(self.info(self.add("specific", target_subdir="Art"))["target"], "Art")
+        self.assertEqual(self.info(self.add("new"))["target"], "Later")
+        for invalid in ("../other", "/root", "a//b", ".private"):
+            self.assertEqual(
+                self.api.put("/api/settings", json={"default_target_subdir": invalid}).status_code,
+                422,
+            )
+        (self.store.root / "galleries" / "alias").symlink_to(self.store.config)
+        self.assertEqual(
+            self.api.put("/api/settings", json={"default_target_subdir": "alias"}).status_code, 400
+        )
+        self.assertEqual(self.api.get("/api/settings").json()["default_target_subdir"], "Later")
+
+    def test_credential_expiry_and_waiting_tasks(self):
+        self.add(url=PROFILE)
+        expiry = int(time.time()) + 600
+        raw = (
+            JAR
+            + f".x.com\tTRUE\t/\tTRUE\t{expiry}\tfirst\tfake\n.x.com\tTRUE\t/\tTRUE\t{expiry + 5}\tsecond\tfake\n".encode()
+        )
+        self.assertTrue(self.api.post("/api/cookies/import?site=x", content=raw).is_success)
+        other = self.add("other", "https://x.com/another")
+        self.act(other, "pause")
+        self.add("public", "https://x.com/another/status/1234")
+        self.add("queued", "https://x.com/third")
+        self.api.post("/api/cookies/x/check")
+        summary = self.api.get("/api/cookies").json()[0]
+        self.assertEqual(summary["earliest_expiry"], expiry)
+        self.assertIsNone(summary["last_verified"])
+        self.assertEqual((summary["affected"], summary["waiting_auth"]), (3, 1))
+        self.assertTrue(
+            self.api.post("/api/cookies/import?site=x&confirm_count=3", content=JAR).is_success
+        )
+        summary = self.api.get("/api/cookies").json()[0]
+        self.assertEqual((summary["affected"], summary["waiting_auth"]), (3, 2))
+        self.assertIsNone(summary["earliest_expiry"])
+        self.assertNotIn("revision", summary)
+
+    def test_account_summary_distinguishes_media_and_task_states(self):
+        self.cookie()
+        self.add(url=PROFILE)
+        self.run_job(Source(asset(1)))
+        current = self.accounts()[0]
+        self.assertEqual(current["latest_counts"], {"saved": 1, "existing": 0, "failed": 0})
+        self.assertIsNone(current["unfinished_task_id"])
+        aid = current["id"]
+        second = self.add("again", None, account_id=aid)
+        self.assertEqual(self.accounts()[0]["unfinished_task_id"], second)
+        self.assertEqual(self.accounts()[0]["latest_counts"], current["latest_counts"])
+
+        class Broken(Source):
+            def open(self, item):
+                if item.post == "333":
+                    raise Fault("invalid_image")
+                return super().open(item)
+
+        execute(
+            self.store, *queue.claim(self.store), Broken(asset(1), asset(2, 222), asset(3, 333))
+        )
+        failed = self.accounts()[0]
+        self.assertEqual(failed["latest_counts"], {"saved": 1, "existing": 1, "failed": 1})
+        self.assertEqual((failed["unfinished"], failed["unfinished_task_id"]), (1, second))
+        third = self.add("third", None, account_id=aid)
+        self.act(third, "pause")
+        self.assertEqual(self.accounts()[0]["unfinished_task_id"], third)
+        self.act(third, "cancel")
+        self.assertEqual(self.accounts()[0]["unfinished_task_id"], second)
+        self.assertEqual(
+            self.api.post(f"/api/gallery/accounts/{aid}/reset", json={"confirm": True}).status_code,
+            200,
+        )
+        self.assertEqual(self.accounts()[0]["unfinished"], 0)
+        self.assertIsNone(self.accounts()[0]["unfinished_task_id"])
+
+
+class WebContract(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.store = Store(self.root / "config", self.root / "downloads")
+        self.store.root.mkdir()
+        self.store.config.mkdir()
+        password = self.root / "password"
+        password.write_text("test")
+        stack.enter_context(
+            patch.dict(
+                os.environ, WEB_PASSWORD_FILE=str(password), WEB_ORIGIN="", COOKIE_SECURE="true"
+            )
+        )
+        self.dist = self.root / "dist"
+
+    def client(self):
+        return TestClient(
+            create_app(self.store, False, web_dist=self.dist), base_url="https://testserver"
+        )
+
+    def test_backend_only_and_version_visibility(self):
+        with self.client() as api:
+            self.assertEqual(api.get("/").status_code, 404)
+            self.assertEqual(api.get("/api/health").json(), {"status": "ok"})
+            self.assertEqual(
+                api.get("/api/auth/status").json(),
+                {"authenticated": False, "version": api.app.version},
+            )
+            self.assertEqual(api.get("/api/system/status").status_code, 401)
+            api.post("/api/auth/login", headers={"X-NFM-Request": "1"}, json={"password": "test"})
+            system = api.get("/api/system/status").json()
+            self.assertEqual(system["version"], api.app.version)
+            self.assertEqual(system["engine_versions"], {"gallery-dl": version("gallery-dl")})
+
+    def test_spa_public_files_and_api_boundary(self):
+        (self.dist / "assets").mkdir(parents=True)
+        (self.dist / "index.html").write_text("<title>Fixture</title>")
+        (self.dist / "assets/main.js").write_text("export default 1")
+        (self.dist / ".env").write_text("must not serve")
+        (self.dist / "assets/private.txt").symlink_to(self.root / "password")
+        with self.client() as api:
+            for path in ("/", "/tasks/active", "/settings/"):
+                self.assertEqual(api.get(path).text, "<title>Fixture</title>")
+                head = api.head(path)
+                self.assertEqual((head.status_code, head.content), (200, b""))
+            asset = api.get("/assets/main.js")
+            self.assertIn("javascript", asset.headers["content-type"])
+            self.assertEqual(asset.text, "export default 1")
+            self.assertEqual(api.head("/assets/main.js").content, b"")
+            self.assertEqual(
+                api.get(
+                    "/assets/main.js", headers={"If-None-Match": asset.headers["etag"]}
+                ).status_code,
+                304,
+            )
+            for path in (
+                "/.env",
+                "/assets/missing",
+                "/missing.png",
+                "/assets/private.txt",
+                "/%2E%2E/password",
+            ):
+                self.assertEqual(api.get(path).status_code, 404, path)
+            self.assertEqual(api.post("/settings").status_code, 405)
+            self.assertEqual(
+                api.post("/api/auth/login", json={"password": "test"}).status_code, 403
+            )
+            api.headers["X-NFM-Request"] = "1"
+            self.assertEqual(
+                api.post(
+                    "/api/auth/login",
+                    headers={"Origin": "https://other.invalid"},
+                    json={"password": "test"},
+                ).status_code,
+                403,
+            )
+            for path in ("/api", "/api/tasks", "/api/unknown"):
+                self.assertEqual(api.get(path).status_code, 401)
+            self.assertEqual(
+                api.post("/api/auth/login", json={"password": "test"}).status_code, 200
+            )
+            self.assertEqual(api.get("/api/tasks").status_code, 200)
+            for path in ("/api", "/api/unknown"):
+                r = api.get(path)
+                self.assertEqual(r.status_code, 404)
+                self.assertIn("application/json", r.headers["content-type"])
+
+    def test_previous_db_upgrades_in_place(self):
+        self.store.cookies.mkdir(mode=0o700)
+        revision = "f" * 32
+        path = self.store.cookies / (revision + ".txt")
+        path.write_bytes(JAR.replace(b"\t0\t", b"\t200\t"))
+        path.chmod(0o600)
+        with self.store.connection(True) as db:
+            db.execute("""CREATE TABLE site_credentials(site TEXT PRIMARY KEY,revision TEXT NOT NULL,
+                scope TEXT NOT NULL,entries INTEGER NOT NULL,updated REAL NOT NULL,invalid INTEGER DEFAULT 0)""")
+            db.execute("INSERT INTO site_credentials VALUES('x',?,'old',3,100,0)", (revision,))
+        for _ in range(2):
+            with self.store.owner(), self.store.connection() as db:
+                row = credentials.get(db, "x")
+                self.assertEqual(row["revision"], revision)
+                self.assertEqual(row["earliest_expiry"], 200)
+                self.assertIsNone(row["last_verified"])
+                self.assertTrue(path.is_file())
 
 
 class Boundaries(unittest.TestCase):

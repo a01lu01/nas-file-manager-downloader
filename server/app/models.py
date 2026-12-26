@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Fault(Exception):
@@ -66,6 +66,15 @@ class Settings(Model):
     request_interval_ms: int = Field(1000, ge=0, le=60000)
     item_interval_ms: int = Field(1000, ge=0, le=60000)
     output_format: Output = "folder"
+    default_target_subdir: str = ""
+
+    @field_validator("default_target_subdir")
+    @classmethod
+    def validate_target(cls, value):
+        try:
+            return directory(value)
+        except Fault as exc:
+            raise ValueError(exc.code) from exc
 
     @property
     def limit(self):

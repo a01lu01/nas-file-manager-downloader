@@ -18,14 +18,22 @@ export COOKIE_SECURE=false
 .venv/bin/python -m uvicorn server.app.main:app --host 127.0.0.1 --port 8080 --no-access-log --no-proxy-headers
 ```
 
-设置密码的命令只在第一次执行，已有文件会拒绝覆盖。缺失或空密码会阻止启动。`COOKIE_SECURE=false` 仅用于本机回环 HTTP 调试。以 HTTPS 接入时设为 `true`，并将 `WEB_ORIGIN` 设置为浏览器实际访问的源，例如 `https://downloads.example.org`。请使用独立域名。反向代理保留 Host、转发 `/api/`，请求体最多 1 MiB，关闭敏感请求记录。
+设置密码的命令只在第一次执行，已有文件会拒绝覆盖。缺失或空密码会阻止启动。`COOKIE_SECURE=false` 仅用于本机回环 HTTP 调试。以 HTTPS 接入时设为 `true`，并将 `WEB_ORIGIN` 设置为浏览器实际访问的源，例如 `https://downloads.example.org`。请使用独立域名。反向代理保留 Host、将整个站点的 `/` 和 `/api/` 一并转发给服务，请求体最多 1 MiB，关闭敏感请求记录。
+
+### 前端同源接入
+
+前端工程放在 `web/`，使用 Node.js 24，提交 `package.json` 和 `package-lock.json`，提供 `npm run build` 并将 Vite 输出放在 `web/dist/`。部署基路径为 `/`，使用同源相对地址 `/api/...`。前端工程就绪后，在 `web/` 运行 `npm ci`、`npm run build`，再启动或重启 FastAPI。
+
+- 服务启动时查找 `web/dist/index.html`。找到后允许匿名 GET 和 HEAD 请求页面与构建资源。刷新 `/tasks/active` 等页面时回退到入口。不存在的资源、隐藏文件和越界路径返回 404。只有构建产物对外可见。
+- `/api` 及其子路径保留原有会话和写请求校验，API 错误不会回退到 HTML。前端可先用 `GET /api/auth/status` 判断会话并展示版本。缺少前端产物时 API 仍可独立运行。
+- Docker 构建阶段从仓库源码执行 `npm ci` 和 `npm run build`。运行镜像只复制 `dist/`，不包含 Node.js、前端源码或依赖目录。当前尚无前端工程时保留纯后端构建。已有前端工程时缺锁文件、构建失败或未生成入口会使构建失败。
 
 ### NAS 容器
 
 1. 在仓库根目录运行 `docker build -f server/Dockerfile -t nfm-downloader:local .`。参照 [Compose](../deploy/compose.example.yaml) 和[环境变量](../deploy/.env.example) 在 `deploy/` 准备私有 `.env`，填写镜像标签、非 root UID/GID 和对外 HTTPS 源。
 2. 准备上述三个私有目录和密码文件。确认容器 UID 能读密码文件、读写配置卷和下载卷。密码文件仅向该用户开放读取权限。只把 `downloads/galleries/` 提供给 NAS 共享。暂存区和成品位于同一个支持排他重命名的文件系统。不要让不受信任的用户写入服务管理的目录。
 3. 在 `deploy/` 运行 `docker compose -f compose.example.yaml config --quiet` 和 `docker compose -f compose.example.yaml up -d`。只映射本机回环端口。通过 `GET /api/health` 确认进程可用。健康检查不代表站点授权可用。
-4. 备份前停服，完整保存配置目录、下载卷和密码文件，限制备份访问权限。有 WAL 时不能只复制单个数据库文件。开发版暂无旧库导入或自动跨版本迁移承诺。
+4. 备份前停服，完整保存配置目录、下载卷和密码文件，限制备份访问权限。有 WAL 时不能只复制单个数据库文件。首次从上一版启动时自动补齐授权摘要字段，保留原有任务与授权。旧授权没有可核对的成功访问时间，初始为 `null`。
 
 ## 调用方式
 
@@ -48,6 +56,19 @@ export COOKIE_SECURE=false
 | POST `/gallery/accounts/{id}/reset` | `{"confirm":true}`，有活动或暂停任务时拒绝。清除成功时间，保留媒体文件。旧任务无法回写新进度 |
 
 上限单位为 bit/s，`download_limit_bps` 和 `channels.gallery.download_limit_bps` 取非零值中的最小值，均为 0 时不限。例如全局设为 16,000,000，画廊设为 8,000,000，媒体内容的目标上限为 1 MB/s。`bytes_per_second` 是下载内容的采样字节速率。按块读取并重算限速，允许短时波动。页面元数据和协议开销另计。`request_interval_ms` 与 `item_interval_ms` 独立控制请求和媒体间隔。默认各 1 秒，预留 512 MiB 磁盘空间。关闭画廊会暂停已有待执行任务，重新启用后需明确恢复。
+
+### 管理页字段约定
+
+| 接口 | 字段与行为 |
+| --- | --- |
+| GET `/auth/status` | 返回 `authenticated` 和下载器 `version`。登录前也能读取，健康检查格式保持不变 |
+| GET `/system/status` | 增加 `version` 和 `engine_versions["gallery-dl"]`，后者来自运行环境的已装包 |
+| GET `/tasks`、GET `/tasks/{id}` | `url` 是已规范化的 HTTPS 来源地址，去掉查询参数和片段。ArtStation 作品与相册可直接用路径区分 |
+| GET `/tasks` | `status` 兼容单值和逗号分隔的多值。队列可传 `status=running,pending,cooling_down,paused`。`total` 为过滤后总数。`status_counts` 是全局七种状态的数量，含零值，不受条件与分页影响。未知或空状态返回 422，全部状态请省略参数 |
+| GET `/cookies` | `earliest_expiry` 为导入时有效条目中最早的非零过期时间，只有会话 Cookie 时为 `null`。`last_verified` 为本修订实际携带授权并成功解析站点后记录的访问时间。两者均为 Unix 秒。初次导入、替换后未实测时 `last_verified` 为 `null`，本地检查不更新时间。该值不保证登录仍有效 |
+| GET `/cookies` | `affected` 仍用于替换和删除时的数量确认。`waiting_auth` 只统计该站授权任务中因 `credential_required`、`credential_invalid`、`credential_changed` 或 `credential_unavailable` 而暂停的数量，不含用户主动暂停 |
+| GET `/gallery/accounts` | `latest_counts` 包含 `saved`、`existing`、`failed`，对应最近已开始且仍保留的账号任务中已发布、已存在、下载失败的媒体项数。待执行任务不会冲掉上次统计。`unfinished_task_id` 优先指向当前任务，其次是最近的失败任务，无记录时为 `null`。重置账号后忽略旧进度。可用任务详情决定恢复或重试 |
+| GET、PUT `/settings` | `default_target_subdir` 是 `galleries/` 下的相对子目录，默认空字符串。新任务省略 `target_subdir` 时沿用设置，显式传 `""` 回到根目录。已入队任务和通过 `account_id` 继续的账号保留原位置。禁止绝对路径、越界和符号链接 |
 
 ### 导入授权
 

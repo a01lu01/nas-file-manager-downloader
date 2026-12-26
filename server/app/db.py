@@ -8,7 +8,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from .models import Settings, require
+from .models import Fault, Settings, require
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS settings (
  global_pause INTEGER DEFAULT 0, gallery_pause INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS site_credentials (
  site TEXT PRIMARY KEY, revision TEXT NOT NULL, scope TEXT NOT NULL,
- entries INTEGER NOT NULL, updated REAL NOT NULL, invalid INTEGER DEFAULT 0);
+ entries INTEGER NOT NULL, updated REAL NOT NULL, invalid INTEGER DEFAULT 0,
+ earliest_expiry INTEGER, last_verified REAL);
 CREATE TABLE IF NOT EXISTS site_limits(site TEXT PRIMARY KEY, until REAL);
 CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, created REAL, receipt TEXT);
 CREATE TABLE IF NOT EXISTS account_sources(
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS tasks (
  next_run REAL DEFAULT 0, pages INTEGER DEFAULT 0, cursor TEXT, speed REAL DEFAULT 0, received INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS queue ON tasks(status,created);
 CREATE INDEX IF NOT EXISTS batch ON tasks(batch_id);
+CREATE INDEX IF NOT EXISTS account_tasks ON tasks(account_id,generation);
 CREATE TABLE IF NOT EXISTS task_items(
  task TEXT REFERENCES tasks(id) ON DELETE CASCADE, item TEXT, part TEXT, ordinal INTEGER,
  kind TEXT, published REAL, state TEXT, size INTEGER DEFAULT 0, hash TEXT, name TEXT, error TEXT, page INTEGER, retries INTEGER DEFAULT 0,
@@ -72,6 +74,8 @@ class Store:
                 db.commit()
                 db.execute("PRAGMA journal_mode=WAL")
                 db.executescript(SCHEMA)
+                db.execute("BEGIN IMMEDIATE")
+                self.upgrade_credentials(db)
                 db.execute(
                     "INSERT OR IGNORE INTO settings(id,config) VALUES(1,?)",
                     (Settings().model_dump_json(),),
@@ -84,6 +88,29 @@ class Store:
                     if re.fullmatch(r"[0-9a-f]{32}", path.stem) and path.stem not in active:
                         path.unlink()
             yield lock
+
+    def upgrade_credentials(self, db):
+        """Upgrade the original credential table under the instance lock."""
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(site_credentials)")}
+        if "last_verified" not in columns:
+            db.execute("ALTER TABLE site_credentials ADD COLUMN last_verified REAL")
+        if "earliest_expiry" in columns:
+            return
+        from .credentials import earliest_expiry, load
+
+        db.execute("ALTER TABLE site_credentials ADD COLUMN earliest_expiry INTEGER")
+        for row in db.execute("SELECT site,revision,updated FROM site_credentials").fetchall():
+            try:
+                jar = load(self, row["site"], row["revision"], as_of=row["updated"])
+            except Fault:
+                # Preserve unreadable revisions and let the existing recovery flow handle them.
+                db.execute("UPDATE site_credentials SET invalid=1 WHERE site=?", (row["site"],))
+                hold_site(db, row["site"], "credential_unavailable")
+                continue
+            db.execute(
+                "UPDATE site_credentials SET earliest_expiry=? WHERE site=?",
+                (earliest_expiry(jar), row["site"]),
+            )
 
     @contextmanager
     def connection(self, write=False):

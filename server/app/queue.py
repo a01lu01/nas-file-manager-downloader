@@ -68,7 +68,9 @@ def normalize(db, entry, cfg):
         "mode": entry.mode,
         "start": start,
         "end": end,
-        "target": directory(entry.target_subdir),
+        "target": directory(
+            cfg.default_target_subdir if entry.target_subdir is None else entry.target_subdir
+        ),
         "auth": auth,
         "output": output,
         "media": json.dumps(media),
