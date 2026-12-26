@@ -1,0 +1,95 @@
+# 画廊后端开发版
+
+当前实现提供单管理员 HTTP API。Web 管理页、扩展、独立视频、文件直链和 BT 通道待开发。服务只对本人有权下载的内容使用。画廊默认关闭。
+
+## 本地启动
+
+在仓库根目录使用 Python 3.12。准备两个独立、真实存在且当前用户可写的目录。配置目录必须位于本机文件系统。保持一个实例、一个 Uvicorn worker。不要开启自动重载。
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements.txt
+umask 077
+mkdir -p deploy/config deploy/downloads deploy/secrets
+export WEB_PASSWORD_FILE="$PWD/deploy/secrets/downloader_password"
+export CONFIG_DIR="$PWD/deploy/config" DOWNLOAD_DIR="$PWD/deploy/downloads"
+export COOKIE_SECURE=false
+.venv/bin/python -c 'from getpass import getpass; from pathlib import Path; import os; p=getpass("设置管理员密码 "); assert p.strip(); Path(os.environ["WEB_PASSWORD_FILE"]).open("x").write(p)'
+.venv/bin/python -m uvicorn server.app.main:app --host 127.0.0.1 --port 8080 --no-access-log --no-proxy-headers
+```
+
+设置密码的命令只在第一次执行，已有文件会拒绝覆盖。缺失或空密码会阻止启动。`COOKIE_SECURE=false` 仅用于本机回环 HTTP 调试。以 HTTPS 接入时设为 `true`，并将 `WEB_ORIGIN` 设置为浏览器实际访问的源，例如 `https://downloads.example.org`。请使用独立域名。反向代理保留 Host、转发 `/api/`，请求体最多 1 MiB，关闭敏感请求记录。
+
+### NAS 容器
+
+1. 在仓库根目录运行 `docker build -f server/Dockerfile -t nfm-downloader:local .`。参照 [Compose](../deploy/compose.example.yaml) 和[环境变量](../deploy/.env.example) 在 `deploy/` 准备私有 `.env`，填写镜像标签、非 root UID/GID 和对外 HTTPS 源。
+2. 准备上述三个私有目录和密码文件。确认容器 UID 能读密码文件、读写配置卷和下载卷。密码文件仅向该用户开放读取权限。只把 `downloads/galleries/` 提供给 NAS 共享。暂存区和成品位于同一个支持排他重命名的文件系统。不要让不受信任的用户写入服务管理的目录。
+3. 在 `deploy/` 运行 `docker compose -f compose.example.yaml config --quiet` 和 `docker compose -f compose.example.yaml up -d`。只映射本机回环端口。通过 `GET /api/health` 确认进程可用。健康检查不代表站点授权可用。
+4. 备份前停服，完整保存配置目录、下载卷和密码文件，限制备份访问权限。有 WAL 时不能只复制单个数据库文件。开发版暂无旧库导入或自动跨版本迁移承诺。
+
+## 调用方式
+
+所有路径均相对于 `/api`。写请求带 `X-NFM-Request: 1`，浏览器 Origin 必须与配置相符。使用带 Content-Length 的请求。默认请求体为 JSON。除健康、登录和会话状态外都需要登录。会话 Cookie 限 `/api`、HttpOnly、SameSite=Lax，默认 Secure，12 小时有效，服务重启失效。连续一分钟内 10 次错误密码会临时限制登录。
+
+| 接口 | 用法 |
+| --- | --- |
+| GET `/health`、GET `/auth/status` | 服务存活、当前会话状态 |
+| POST `/auth/login`、POST `/auth/logout` | 提交 `{"password":"…"}`，保留响应中的会话 Cookie。退出时无请求体 |
+| GET、PUT `/settings` | 先读取后整体写回，未提供的字段恢复默认值。设置 `channels.gallery.enabled=true` 开启画廊 |
+| GET `/system/status` | 观察可用通道、速率、限速、暂停标记、站点冷却和剩余空间 |
+| POST `/system/pause` | `{"scope":"global","paused":true}`，也支持 `gallery`。解除两级暂停后仅恢复系统暂停的任务 |
+| POST `/resolve`、POST `/tasks` | 相同的单行或批量格式。预检不联网、不写任务，入队按行返回结果 |
+| GET `/tasks` | 按 `batch_id, account_id, site, status, channel, engine, keyword, since, until, offset, limit` 查询。时间条件按创建时间，单位为 Unix 秒 |
+| GET `/tasks/{id}`、GET `/tasks/{id}/logs` | 阶段、计数、下次重试时间、媒体明细、成品相对路径。明细按 `offset, limit` 分页，事件支持 `offset` 或 `tail` |
+| POST `/tasks/{id}/{action}` | `pause, resume, retry, cancel`。暂停后用 resume，失败、取消或冷却中用 retry。手动重试仍遵守站点冷却时间 |
+| POST `/tasks/batch` | `{"action":"retry","ids":["…","…"],"confirm_count":2}`，按项返回结果，最多 100 项 |
+| DELETE `/tasks/{id}` | 删除已完成、失败或已取消的任务记录、请求键、日志和私有暂存，保留成品、媒体索引和账号进度 |
+| GET `/gallery/accounts` | 返回内部编号、当前账号名、稳定发布者 ID、保存位置、筛选类型、未完成数和 `last_success_until` |
+| POST `/gallery/accounts/{id}/reset` | `{"confirm":true}`，有活动或暂停任务时拒绝。清除成功时间，保留媒体文件。旧任务无法回写新进度 |
+
+上限单位为 bit/s，`download_limit_bps` 和 `channels.gallery.download_limit_bps` 取非零值中的最小值，均为 0 时不限。例如全局设为 16,000,000，画廊设为 8,000,000，媒体内容的目标上限为 1 MB/s。`bytes_per_second` 是下载内容的采样字节速率。按块读取并重算限速，允许短时波动。页面元数据和协议开销另计。`request_interval_ms` 与 `item_interval_ms` 独立控制请求和媒体间隔。默认各 1 秒，预留 512 MiB 磁盘空间。关闭画廊会暂停已有待执行任务，重新启用后需明确恢复。
+
+### 导入授权
+
+只接受本人主动导出的单站点 Netscape Cookie 文件，最大 512 KiB。用 `POST /cookies/import?site=x` 上传原始文件内容或 multipart 的 `file` 字段。ArtStation 使用 `site=artstation`。拒绝无关域、错误格式及全部过期的文件。X 使用 x.com 域的登录资料，需有根路径可用的 auth_token 和 ct0。twid 可用于判断替换前后是否是同一登录身份。身份不明时，采用独立的修订范围，不合并旧账号的更新记录。
+
+- `GET /cookies` 只返回站点摘要和受影响任务数 `affected`。替换时追加 `&confirm_count=N`，删除用 `DELETE /cookies/{site}?confirm_count=N`。数量不一致会返回 409。
+- `POST /cookies/{site}/check` 只检查本地文件。授权撤销、替换或登录明确失效会暂停依赖授权的任务。更新后手动恢复，公开任务不使用导入的授权。
+- 文件保存在私有配置卷 `cookies/`，目录 0700、文件 0600。它们是可读的登录秘密，应像密码一样保护。禁止把文件、登录请求、原始响应和会话放入仓库、日志或问题反馈。
+
+### 批量请求示例
+
+```json
+{
+  "items": [
+    {
+      "request_key": "batch1-row1",
+      "url": "https://www.artstation.com/artwork/Example",
+      "output_format": "cbz",
+      "target_subdir": "Illustration"
+    },
+    {
+      "request_key": "batch1-row2",
+      "url": "https://x.com/example/media",
+      "media": ["photo", "animated_gif", "video"],
+      "mode": "all",
+      "auth": "cookie"
+    }
+  ]
+}
+```
+
+链接为格式示例。单项可直接提交一行对象。每批 1 至 100 行。客户端为每行新意图生成独立 `request_key`，回执丢失时原样重发。相同键和内容返回已有任务，键冲突、批内重复、未支持的站点按行返回 `error`。检查 `results` 中每一行，不以 HTTP 200 推断全部入队。查询参数与片段在识别链接时丢弃。目标只能是 `galleries/` 下的相对子目录。普通作品与单帖可选 `folder, zip, cbz`。账号固定为文件夹，按稳定账号 ID 和帖子 ID 保存。
+
+- ArtStation 支持 `/artwork/{作品}` 和 `/{作者}/albums/{数字}` 的图片。含嵌入播放器、无可用图片或读取不完整的项目会报告错误。
+- X 支持 `/{账号}/status/{帖子}`、`/{账号}`、`/{账号}/media`，兼容 twitter.com 输入。单帖默认公开，账号需 Cookie。缺授权的任务会先保存为暂停。媒体只选择站内图片、动图或原生 MP4。
+- 指定时间段可传 `{"request_key":"range-1","url":"https://x.com/example","mode":"range","start":"2026-08-01","end":"2026-08-31","timezone":"Asia/Shanghai"}`。日期包含结束日，时间戳使用 ISO 8601、包含起点并排除终点。默认时区为上海。按原帖时间筛选，补下历史不覆盖成功时间。
+- 首次全量完成后从账号列表取 `id`，提交 `{"request_key":"update-1","account_id":1,"mode":"incremental"}`。自动沿用账号、授权范围、类型和保存位置。从上次完整扫描的起始时刻开始，截至本次首次执行时刻。重试保留原范围，无新增也能完成检查。
+
+## 恢复与验证边界
+
+单进程调度器按队列顺序领取任务，每次只启动一个独立执行进程。超时、5xx 和限流默认冷却 5 分钟，遵循更长的 Retry-After。默认自动重试上限为 3 次。同站冷却期间可执行其他站点。低空间、挂载异常或发布位置不确定时暂停。重新执行按项验摘要，未完成的单个媒体重新下载。账号页可从已核对的分页位置继续，分页失效后按冻结范围重扫。普通图集会重新读取元数据，复用已核验的媒体。
+
+成品按同卷排他重命名发布。同名成品添加序号。SQLite 记录发布前的目标、文件标识和摘要，启动时核对未确认的移动。删除任务不删除已发布的内容。图片核验包括解码，MP4 校验容器结构，不保证所有设备能播放。
+
+自动测试用受控的 ArtStation 响应、合成 X 帖子与媒体、临时数据库和独立执行进程。真实登录、站点的历史深度、媒体原图可用性、Linux 容器与 NAS 文件系统仍待私有环境验证。成功时间仅代表当前访问范围内提取器报告完成的扫描，无法保证站点提供所有历史内容。适配器依赖固定版本的提取器内部接口，升级前需重新验证。

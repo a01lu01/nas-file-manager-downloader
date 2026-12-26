@@ -1,9 +1,9 @@
 """Small read-only checks for files and offline SQLite snapshots."""
 
-from contextlib import closing
 import hashlib
-from pathlib import Path
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 
 def require(condition, reason):

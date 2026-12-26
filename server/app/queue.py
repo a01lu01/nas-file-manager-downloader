@@ -1,0 +1,361 @@
+"""Transactional admission, transitions, scheduling and retry policy."""
+
+import json
+import time
+import uuid
+
+from pydantic import ValidationError
+
+from . import credentials
+from .db import event, hold_site, paused, settings, task_row, transition
+from .models import Entry, Fault, bounds, digest, directory, identify, require
+from .storage import check_disk
+
+ACTIVE = ("pending", "running", "cooling_down")
+TERMINAL = ("failed", "completed", "cancelled")
+
+
+def normalize(db, entry, cfg):
+    source = None
+    if entry.account_id:
+        source = db.execute(
+            "SELECT * FROM account_sources WHERE id=?", (entry.account_id,)
+        ).fetchone()
+        require(source and not entry.url, "invalid_account")
+        require(
+            all(
+                x is None
+                for x in (entry.auth, entry.media, entry.target_subdir, entry.output_format)
+            ),
+            "account_options_locked",
+        )
+        entry = entry.model_copy(
+            update={
+                "url": f"https://x.com/{source['handle']}/media",
+                "auth": "cookie",
+                "media": json.loads(source["media"]),
+                "target_subdir": source["target"],
+            }
+        )
+    site, kind, url, name = identify(entry.url)
+    require(entry.mode == "all" or kind == "account", "invalid_mode")
+    start, end = bounds(entry)
+    require(start is None or start < time.time(), "future_range")
+    if entry.mode == "incremental":
+        require(source and source["checked"] is not None, "full_scan_required")
+        start = source["checked"]
+    auth = entry.auth or ("cookie" if kind == "account" else "public")
+    require(auth == "cookie" or kind != "account", "cookie_required")
+    cred = credentials.get(db, site) if auth == "cookie" else None
+    if cred and cred["invalid"]:
+        cred = None
+    if source and cred:
+        require(cred["scope"] == source["scope"], "different_identity")
+    output = entry.output_format or ("folder" if kind == "account" else cfg.output_format)
+    require(kind != "account" or output == "folder", "account_folder_only")
+    media = sorted(
+        set(
+            entry.media
+            or (["photo"] if site == "artstation" else ["photo", "animated_gif", "video"])
+        )
+    )
+    require(site == "x" or media == ["photo"], "unsupported_media")
+    return {
+        "site": site,
+        "kind": kind,
+        "url": url,
+        "handle": name,
+        "mode": entry.mode,
+        "start": start,
+        "end": end,
+        "target": directory(entry.target_subdir),
+        "auth": auth,
+        "output": output,
+        "media": json.dumps(media),
+        "revision": cred["revision"] if cred else None,
+        "scope": source["scope"] if source else (cred["scope"] if cred else None),
+        "account_id": entry.account_id,
+        "generation": source["generation"] if source else 0,
+    }
+
+
+def submit(store, rows, preview=False):
+    require(1 <= len(rows) <= 100, "batch_size")
+    results = []
+    seen = set()
+    batch = uuid.uuid4().hex
+    created = False
+    with store.connection(not preview) as db:
+        cfg = settings(db)
+        for index, raw in enumerate(rows):
+            answer = {"row": index + 1}
+            results.append(answer)
+            try:
+                entry = Entry.model_validate(raw)
+                fingerprint = digest(entry.model_dump())
+                if not preview:
+                    require(entry.request_key, "request_key_required")
+                    old = db.execute(
+                        "SELECT id,fingerprint,dedupe,batch_id,status FROM tasks WHERE request_key=?",
+                        (entry.request_key,),
+                    ).fetchone()
+                    if old:
+                        require(fingerprint == old["fingerprint"], "key_conflict")
+                        seen.add(old["dedupe"])
+                        answer.update(
+                            task_id=old["id"],
+                            batch_id=old["batch_id"],
+                            status=old["status"],
+                            replayed=True,
+                        )
+                        continue
+                data = normalize(db, entry, cfg)
+                answer.update(
+                    {
+                        k: data[k]
+                        for k in (
+                            "site",
+                            "kind",
+                            "mode",
+                            "auth",
+                            "handle",
+                            "start",
+                            "end",
+                            "target",
+                            "output",
+                        )
+                    }
+                )
+                answer.update(channel="gallery", media=json.loads(data["media"]))
+                key = digest(
+                    {
+                        k: v
+                        for k, v in data.items()
+                        if k not in ("account_id", "generation", "revision")
+                    }
+                )
+                require(key not in seen, "duplicate")
+                seen.add(key)
+                require(cfg.channels.gallery.enabled, "channel_disabled")
+                check_disk(store, cfg, data["target"])
+                reason = None
+                if data["auth"] == "cookie" and not data["revision"]:
+                    reason = "credential_required"
+                elif paused(db):
+                    reason = "system"
+                status = "paused" if reason else "pending"
+                if preview:
+                    answer.update(status=status, reason=reason)
+                    continue
+                if data["account_id"]:
+                    require(
+                        not db.execute(
+                            """SELECT 1 FROM tasks WHERE account_id=? AND
+                        status IN ('pending','running','cooling_down','paused')""",
+                            (data["account_id"],),
+                        ).fetchone(),
+                        "account_busy",
+                    )
+                tid = uuid.uuid4().hex
+                now = time.time()
+                if not created:
+                    db.execute("INSERT INTO batches(id,created) VALUES(?,?)", (batch, now))
+                    created = True
+                data.update(
+                    id=tid,
+                    batch_id=batch,
+                    created=now,
+                    updated=now,
+                    request_key=entry.request_key,
+                    fingerprint=fingerprint,
+                    dedupe=key,
+                    status=status,
+                    reason=reason,
+                )
+                db.execute(
+                    f"INSERT INTO tasks({','.join(data)}) VALUES({','.join('?' for _ in data)})",
+                    tuple(data.values()),
+                )
+                event(db, tid, reason or status)
+                answer.update(status=status, reason=reason, task_id=tid, batch_id=batch)
+            except (ValidationError, UnicodeError):
+                answer.update(error="invalid_entry")
+            except Fault as exc:
+                answer.update(error=exc.code)
+        if created:
+            db.execute("UPDATE batches SET receipt=? WHERE id=?", (json.dumps(results), batch))
+    ids = {r["batch_id"] for r in results if "batch_id" in r}
+    return {
+        "batch_id": batch if created else next(iter(ids)) if len(ids) == 1 else None,
+        "results": results,
+    }
+
+
+def sync_controls(db):
+    enabled = settings(db).channels.gallery.enabled
+    blocked = paused(db)
+    for row in db.execute("""SELECT id,status,reason,next_run FROM tasks WHERE
+        status IN ('running','pending','cooling_down') OR (status='paused' AND reason='system')""").fetchall():
+        if not enabled:
+            transition(db, row["id"], "paused", "channel_disabled")
+        elif blocked and row["status"] != "paused":
+            transition(db, row["id"], "paused", "system")
+        elif not blocked and row["status"] == "paused":
+            transition(
+                db, row["id"], "cooling_down" if row["next_run"] > time.time() else "pending"
+            )
+
+
+def action(store, db, tid, op):
+    t = task_row(db, tid)
+    state = t["status"]
+    if op == "pause":
+        require(
+            state in ACTIVE or (state == "paused" and t["reason"] == "system"), "invalid_state", 409
+        )
+        transition(db, tid, "paused", "user")
+    elif op == "cancel":
+        require(state in (*ACTIVE, "paused"), "invalid_state", 409)
+        transition(db, tid, "cancelled")
+    else:
+        require(
+            (op == "retry" and state in ("failed", "cancelled", "cooling_down"))
+            or (op == "resume" and state == "paused"),
+            "invalid_state",
+            409,
+        )
+        cfg = settings(db)
+        require(cfg.channels.gallery.enabled, "channel_disabled", 409)
+        check_disk(store, cfg, t["target"])
+        if t["account_id"]:
+            source = db.execute(
+                "SELECT generation FROM account_sources WHERE id=?", (t["account_id"],)
+            ).fetchone()
+            require(source[0] == t["generation"], "source_reset", 409)
+            require(
+                not db.execute(
+                    """SELECT 1 FROM tasks WHERE account_id=? AND id!=? AND
+                status IN ('pending','running','cooling_down','paused')""",
+                    (t["account_id"], tid),
+                ).fetchone(),
+                "account_busy",
+                409,
+            )
+        if t["auth"] == "cookie":
+            cred = credentials.get(db, t["site"])
+            require(cred and not cred["invalid"], "credential_required", 409)
+            require(
+                not t["scope"]
+                or t["scope"] == cred["scope"]
+                or t["kind"] != "account"
+                or (not t["account_id"] and t["pages"] == 0),
+                "different_identity",
+                409,
+            )
+            credentials.load(store, t["site"], cred["revision"])
+            db.execute(
+                "UPDATE tasks SET revision=?,scope=? WHERE id=?",
+                (cred["revision"], cred["scope"], tid),
+            )
+        if op == "retry":
+            db.execute("UPDATE tasks SET retries=0,next_run=0 WHERE id=?", (tid,))
+            db.execute("UPDATE task_items SET retries=0 WHERE task=? AND state='failed'", (tid,))
+        if paused(db):
+            transition(db, tid, "paused", "system")
+        else:
+            transition(
+                db,
+                tid,
+                "cooling_down" if op != "retry" and t["next_run"] > time.time() else "pending",
+            )
+    return {"id": tid, "status": task_row(db, tid)["status"]}
+
+
+def claim(store):
+    with store.connection(True) as db:
+        now = time.time()
+        cfg = settings(db)
+        if (
+            not cfg.channels.gallery.enabled
+            or paused(db)
+            or db.execute("SELECT 1 FROM tasks WHERE status='running'").fetchone()
+        ):
+            return
+        for row in db.execute(
+            """SELECT t.* FROM tasks t LEFT JOIN site_limits l ON l.site=t.site
+            WHERE t.status IN ('pending','cooling_down') AND t.next_run<=? AND coalesce(l.until,0)<=?
+            ORDER BY t.rowid""",
+            (now, now),
+        ).fetchall():
+            tid = row["id"]
+            try:
+                check_disk(store, cfg, row["target"])
+                if row["auth"] == "cookie":
+                    cred = credentials.get(db, row["site"])
+                    require(
+                        cred and not cred["invalid"] and cred["revision"] == row["revision"],
+                        "credential_required",
+                    )
+                if row["mode"] == "incremental" and row["start"] >= now:
+                    raise Fault("clock_invalid")
+            except Fault as exc:
+                transition(db, tid, "paused", exc.code)
+                continue
+            attempt = uuid.uuid4().hex
+            db.execute(
+                """UPDATE tasks SET status='running',attempt=?,reason=NULL,next_run=0,
+                phase='extracting',updated=?,end=CASE WHEN kind='account' THEN coalesce(end,?) ELSE end END
+                WHERE id=?""",
+                (attempt, now, now, tid),
+            )
+            event(db, tid, "started")
+            return tid, attempt
+
+
+def failure(store, tid, attempt, error):
+    with store.connection(True) as db:
+        t = db.execute("SELECT * FROM tasks WHERE id=? AND attempt=?", (tid, attempt)).fetchone()
+        if not t:
+            return
+        code = error.code
+        if code in ("network", "rate_limited", "engine_interrupted", "cursor_expired"):
+            cfg = settings(db)
+            until = time.time() + max(error.wait, cfg.cooldown_network_minutes * 60)
+            db.execute("INSERT OR REPLACE INTO site_limits VALUES(?,?)", (t["site"], until))
+            item = db.execute(
+                "SELECT item,retries FROM task_items WHERE task=? AND state='failed' LIMIT 1",
+                (tid,),
+            ).fetchone()
+            if (item["retries"] if item else t["retries"]) < cfg.max_auto_retries:
+                if item:
+                    db.execute(
+                        "UPDATE task_items SET retries=retries+1 WHERE task=? AND item=?",
+                        (tid, item["item"]),
+                    )
+                db.execute("UPDATE tasks SET retries=retries+1,next_run=? WHERE id=?", (until, tid))
+                transition(db, tid, "cooling_down", code)
+                return
+        if code in ("credential_invalid", "credential_unavailable") and t["auth"] == "cookie":
+            db.execute(
+                "UPDATE site_credentials SET invalid=1 WHERE site=? AND revision=?",
+                (t["site"], t["revision"]),
+            )
+            hold_site(db, t["site"], code)
+        elif code in (
+            "low_space",
+            "volume_unavailable",
+            "unsafe_path",
+            "check_publication",
+            "source_changed",
+            "different_identity",
+        ):
+            transition(db, tid, "paused", code)
+        else:
+            transition(db, tid, "failed", code)
+
+
+def recover(store):
+    with store.connection(True) as db:
+        for row in db.execute("SELECT id FROM tasks WHERE status='running'").fetchall():
+            transition(db, row["id"], "pending", "interrupted")
+        sync_controls(db)

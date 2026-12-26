@@ -1,6 +1,6 @@
 # 初版文件来源与使用说明
 
-[下载器设计文档](nas-file-manager-downloader-design.md)保留了原稿。第 7 节描述候选结构和配置，当前文件以[仓库目录](../README.md#目录)为准。Web 资源单独放在 `web/`，部署示例放在 `deploy/`。
+[总体设计](nas-file-manager-downloader-design.md)从原始草案演进，已纳入四个可选通道与两级限速。第 7 节描述候选结构和配置，首版范围见[画廊计划](0.1.0-gallery-plan.md)，当前文件以[仓库目录](../README.md#目录)为准。Web 资源单独放在 `web/`，部署示例放在 `deploy/`。
 
 ## 来源
 

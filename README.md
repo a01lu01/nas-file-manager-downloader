@@ -2,30 +2,34 @@
 
 # NFM Downloader
 
-NFM 下载器是面向 NAS 的独立下载工具。设计目标是让用户通过 Web 提交图集、视频或大文件链接，由 NAS 在后台下载。Chrome 和 Edge 扩展可作为快捷入口。
+NFM 下载器是面向 NAS 的独立下载工具。计划提供画廊、视频、HTTP(S) 文件直链和 BT（种子、磁力链接）四个可选通道。各通道独立开关和限速，共享全局带宽上限。用户通过 Web 管理任务，后续可选用 Chrome 和 Edge 扩展。
 
 下载器独立管理登录、任务和存储，无需安装 NFM App、NFM Server 或 Media Worker。下载完成的文件可通过已有的 SMB 或 WebDAV 共享访问。
 
-**当前为仓库初版。** 已整理设计稿、可复用模块、品牌资源和配置示例。下载服务、管理页面和浏览器扩展尚未实现，暂无可部署镜像。仅用于下载有权获取的内容。
+**当前进度为 0.1.0 画廊后端开发版。** 可在本地运行 HTTP API，附 Dockerfile、Compose 示例和[启动与接口说明](docs/backend.md)。管理页面与扩展尚未实现，暂未发布镜像。ArtStation、X 已有离线样本测试，真实站点和 NAS 容器仍待验收。仅下载有权获取的内容。
 
-[设计文档](docs/nas-file-manager-downloader-design.md) · [文件来源与使用说明](docs/reuse.md)
+**[0.1.0 首版计划 · 画廊批量下载与账号更新](docs/0.1.0-gallery-plan.md)** 首批聚焦画廊，支持站点 Cookie 授权、批量提交、自动重试、进度恢复及全局与画廊两级限速。X（Twitter）账号可下载全部可见媒体、指定时间段或只下载上次成功检查后的新增内容。独立视频、文件直链和 BT 通道留待后续版本。
+
+[0.1.0 技术架构](docs/0.1.0-architecture.md) · [总体设计草案](docs/nas-file-manager-downloader-design.md) · [文件来源与使用说明](docs/reuse.md)
 
 ## 目录
 
 | 目录 | 当前内容 |
 | --- | --- |
-| [server](server/) | 文件摘要与 SQLite 离线快照校验 |
+| [server](server/) | FastAPI 接口、SQLite 队列、画廊适配器、下载执行器与 Dockerfile |
 | [web](web/) | 图标、明暗主题、任务样式和 JavaScript 工具 |
 | [extension](extension/) | 浏览器扩展图标素材 |
 | [deploy](deploy/) | 单容器 Compose 和环境变量示例 |
-| [tests](tests/) | 复用模块的单元测试 |
-| [docs](docs/) | 设计稿与来源记录 |
+| [tests](tests/) | 后端离线集成测试及复用模块单元测试 |
+| [docs](docs/) | 首版计划、技术架构、总体设计与来源记录 |
 
 ## 本地检查
 
-在仓库根目录使用 Node.js 24 和 Python 3.12 或更高版本运行，无需安装第三方依赖。
+在仓库根目录使用 Python 3.12 和 Node.js 24 运行。Python 测试使用临时目录、合成凭据和受控响应。
 
 ```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements-dev.txt
+.venv/bin/python -B -m unittest discover -s tests
 node --test tests/web.test.mjs
-python3 -B -m unittest discover -s tests
 ```

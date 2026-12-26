@@ -1,0 +1,436 @@
+"""HTTP API for the standalone, single-administrator NAS service."""
+
+import asyncio
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import Field
+
+from . import credentials, queue, scheduler, storage
+from .db import Store, settings, task_row
+from .models import Fault, Model, Settings, Site, require
+
+SESSION = "nfm_session"
+TTL = 12 * 3600
+PUBLIC = {"/api/health", "/api/auth/status", "/api/auth/login"}
+Action = Literal["pause", "resume", "cancel", "retry"]
+
+
+class Login(Model):
+    password: str = Field(max_length=4096)
+
+
+class Control(Model):
+    scope: Literal["global", "gallery"]
+    paused: bool
+
+
+class Bulk(Model):
+    action: Action
+    ids: list[str] = Field(min_length=1, max_length=100)
+    confirm_count: int = Field(ge=1, le=100)
+
+
+class Reset(Model):
+    confirm: Literal[True]
+
+
+def rows(body):
+    return body["items"] if set(body) == {"items"} and isinstance(body["items"], list) else [body]
+
+
+def task_view(db, t):
+    result = {
+        key: t[key]
+        for key in (
+            "id",
+            "batch_id",
+            "created",
+            "updated",
+            "site",
+            "kind",
+            "handle",
+            "mode",
+            "start",
+            "end",
+            "auth",
+            "account_id",
+            "target",
+            "output",
+            "status",
+            "phase",
+            "reason",
+            "retries",
+            "next_run",
+            "pages",
+            "speed",
+            "received",
+        )
+    }
+    result.update(channel="gallery", engine="gallery-dl", media=json.loads(t["media"]))
+    result["counts"] = {
+        r[0]: r[1]
+        for r in db.execute(
+            "SELECT state,count(*) FROM task_items WHERE task=? GROUP BY state", (t["id"],)
+        )
+    }
+    result["paths"] = [
+        r[0]
+        for r in db.execute(
+            "SELECT path FROM publications WHERE task=? AND state='done' ORDER BY rowid", (t["id"],)
+        )
+    ]
+    return result
+
+
+def system(db, store):
+    cfg = settings(db)
+    flags = db.execute("SELECT * FROM settings").fetchone()
+    try:
+        free = shutil.disk_usage(storage.safe(store, ".")).free
+    except (Fault, OSError):
+        free = None
+    speed = db.execute(
+        "SELECT coalesce(sum(speed),0) FROM tasks WHERE status='running'"
+    ).fetchone()[0]
+    channels = {}
+    for key, c in cfg.channels.model_dump().items():
+        channels[key] = {
+            **c,
+            "available": key == "gallery",
+            "paused": bool(flags["gallery_pause"]) if key == "gallery" else False,
+            "effective_limit_bps": cfg.limit if key == "gallery" else 0,
+            "bytes_per_second": speed if key == "gallery" else 0,
+        }
+    return {
+        "channels": channels,
+        "paused": bool(flags["global_pause"]),
+        "free_bytes": free,
+        "download_limit_bps": cfg.download_limit_bps,
+        "bytes_per_second": speed,
+        "cooldowns": dict(
+            db.execute("SELECT site,until FROM site_limits WHERE until>?", (time.time(),))
+        ),
+    }
+
+
+def create_app(store=None, run_scheduler=True):
+    store = store or Store()
+    sessions = {}
+    failures = deque(maxlen=10)
+    secure = os.getenv("COOKIE_SECURE", "true").lower() != "false"
+    origin = os.getenv("WEB_ORIGIN", "").rstrip("/")
+
+    @asynccontextmanager
+    async def lifespan(app):
+        file = os.getenv("WEB_PASSWORD_FILE")
+        require(file and Path(file).is_file(), "missing_password")
+        value = Path(file).read_bytes().rstrip(b"\r\n")
+        require(value.strip() and len(value) <= 4096, "missing_password")
+        app.state.password = hashlib.sha256(value).digest()
+        del value
+        with store.owner() as lock:
+            await asyncio.to_thread(scheduler.startup, store)
+            stop = asyncio.Event()
+            loop = (
+                asyncio.create_task(scheduler.supervise(store, lock, stop))
+                if run_scheduler
+                else None
+            )
+            try:
+                yield
+            finally:
+                stop.set()
+                if loop:
+                    await loop
+                sessions.clear()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def security(request: Request, call_next):
+        logged_in = sessions.get(request.cookies.get(SESSION), 0) > time.monotonic()
+        request.state.logged_in = logged_in
+        if request.url.path not in PUBLIC and not logged_in:
+            return JSONResponse({"error": "unauthorized"}, 401)
+        if request.method not in ("GET", "HEAD"):
+            actual = request.headers.get("origin")
+            expected = origin or f"{request.url.scheme}://{request.headers.get('host', '')}"
+            if request.headers.get("x-nfm-request") != "1" or (actual and actual != expected):
+                return JSONResponse({"error": "invalid_origin"}, 403)
+            if (
+                request.headers.get("transfer-encoding")
+                or int(request.headers.get("content-length", 0)) > 1024 * 1024
+            ):
+                return JSONResponse({"error": "body_too_large"}, 413)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.exception_handler(Fault)
+    async def known(request, exc):
+        return JSONResponse({"error": exc.code}, exc.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return JSONResponse({"error": "invalid_request"}, 422)
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/api/auth/status")
+    async def status(request: Request):
+        return {"authenticated": request.state.logged_in}
+
+    @app.post("/api/auth/login")
+    async def login(body: Login, response: Response, request: Request):
+        now = time.monotonic()
+        while failures and failures[0] < now - 60:
+            failures.popleft()
+        require(len(failures) < 10, "too_many_attempts", 429)
+        if not secrets.compare_digest(
+            hashlib.sha256(body.password.encode()).digest(), app.state.password
+        ):
+            failures.append(now)
+            raise Fault("unauthorized", 401)
+        sessions.pop(request.cookies.get(SESSION), None)
+        while sessions and (len(sessions) >= 32 or next(iter(sessions.values())) <= now):
+            sessions.pop(next(iter(sessions)))
+        token = secrets.token_urlsafe(32)
+        sessions[token] = now + TTL
+        response.set_cookie(
+            SESSION, token, max_age=TTL, httponly=True, samesite="lax", secure=secure, path="/api"
+        )
+        return {"authenticated": True}
+
+    @app.post("/api/auth/logout")
+    async def logout(request: Request, response: Response):
+        sessions.pop(request.cookies.get(SESSION), None)
+        response.delete_cookie(SESSION, path="/api", secure=secure, httponly=True)
+        return {"authenticated": False}
+
+    @app.get("/api/settings")
+    def read_settings():
+        with store.connection() as db:
+            return settings(db)
+
+    @app.put("/api/settings")
+    def write_settings(body: Settings):
+        with store.connection(True) as db:
+            db.execute("UPDATE settings SET config=?", (body.model_dump_json(),))
+            queue.sync_controls(db)
+            return body
+
+    @app.get("/api/system/status")
+    def state():
+        with store.connection() as db:
+            return system(db, store)
+
+    @app.post("/api/system/pause")
+    def pause(body: Control):
+        with store.connection(True) as db:
+            db.execute(f"UPDATE settings SET {body.scope}_pause=?", (body.paused,))
+            queue.sync_controls(db)
+            return system(db, store)
+
+    @app.post("/api/resolve")
+    def resolve(body: dict):
+        return queue.submit(store, rows(body), True)
+
+    @app.post("/api/tasks")
+    def enqueue(body: dict):
+        return queue.submit(store, rows(body))
+
+    @app.get("/api/tasks")
+    def tasks(
+        batch_id: str | None = None,
+        account_id: int | None = None,
+        site: Site | None = None,
+        status: str | None = None,
+        keyword: str = "",
+        channel: Literal["gallery"] = "gallery",
+        engine: Literal["gallery-dl"] = "gallery-dl",
+        since: float | None = None,
+        until: float | None = None,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(50, ge=1, le=100),
+    ):
+        clauses = ["1"]
+        params = []
+        for column, value in (
+            ("batch_id=?", batch_id),
+            ("account_id=?", account_id),
+            ("site=?", site),
+            ("status=?", status),
+            ("created>=?", since),
+            ("created<?", until),
+            ("instr(lower(url),lower(?))>0", keyword),
+        ):
+            if value is not None:
+                clauses.append(column)
+                params.append(value)
+        sql = " FROM tasks WHERE " + " AND ".join(clauses)
+        with store.connection() as db:
+            total = db.execute("SELECT count(*)" + sql, params).fetchone()[0]
+            items = db.execute(
+                "SELECT *" + sql + " ORDER BY rowid DESC LIMIT ? OFFSET ?", (*params, limit, offset)
+            )
+            return {"total": total, "items": [task_view(db, t) for t in items]}
+
+    @app.get("/api/tasks/{tid}")
+    def detail(tid: str, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+        with store.connection() as db:
+            result = task_view(db, task_row(db, tid))
+            result["items"] = [
+                dict(r)
+                for r in db.execute(
+                    """SELECT item,ordinal,kind,published,state,size,name,error,page,retries
+                FROM task_items WHERE task=? ORDER BY rowid LIMIT ? OFFSET ?""",
+                    (tid, limit, offset),
+                )
+            ]
+            return result
+
+    @app.get("/api/tasks/{tid}/logs")
+    def logs(tid: str, offset: int = Query(0, ge=0), tail: int | None = Query(None, ge=1, le=500)):
+        with store.connection() as db:
+            task_row(db, tid)
+            order = "DESC" if tail else "ASC"
+            events = [
+                dict(r)
+                for r in db.execute(
+                    f"""SELECT id,at,code,item FROM task_events WHERE task=?
+                       ORDER BY id {order} LIMIT ? OFFSET ?""",
+                    (tid, tail or 100, offset),
+                )
+            ]
+            return events[::-1] if tail else events
+
+    @app.post("/api/tasks/batch")
+    def batch(body: Bulk):
+        require(
+            body.confirm_count == len(set(body.ids)) == len(body.ids), "confirm_affected_tasks", 409
+        )
+        results = []
+        with store.connection(True) as db:
+            for tid in body.ids:
+                try:
+                    results.append(queue.action(store, db, tid, body.action))
+                except Fault as exc:
+                    results.append({"id": tid, "error": exc.code})
+        return {"results": results}
+
+    @app.post("/api/tasks/{tid}/{op}")
+    def action(tid: str, op: Action):
+        with store.connection(True) as db:
+            return queue.action(store, db, tid, op)
+
+    @app.delete("/api/tasks/{tid}")
+    def forget(tid: str):
+        with store.connection(True) as db:
+            t = task_row(db, tid)
+            require(t["status"] in queue.TERMINAL, "invalid_state", 409)
+            require(
+                not db.execute(
+                    "SELECT 1 FROM publications WHERE task=? AND state='intent'", (tid,)
+                ).fetchone(),
+                "check_publication",
+                409,
+            )
+            staging = storage.safe(store, Path(".staging") / tid)
+            if staging.exists():
+                shutil.rmtree(staging)
+            db.execute("DELETE FROM tasks WHERE id=?", (tid,))
+            db.execute(
+                "DELETE FROM batches WHERE id=? AND NOT EXISTS (SELECT 1 FROM tasks WHERE batch_id=?)",
+                (t["batch_id"], t["batch_id"]),
+            )
+        return {"deleted": True}
+
+    @app.get("/api/gallery/accounts")
+    def accounts():
+        with store.connection() as db:
+            return [
+                dict(r) | {"media": json.loads(r["media"])}
+                for r in db.execute("""SELECT
+                a.id,a.handle,a.author,a.target,a.media,a.checked AS last_success_until,
+                (SELECT count(*) FROM tasks WHERE account_id=a.id AND status NOT IN ('completed','cancelled')) AS unfinished
+                FROM account_sources a ORDER BY handle""")
+            ]
+
+    @app.post("/api/gallery/accounts/{aid}/reset")
+    def reset(aid: int, body: Reset):
+        with store.connection(True) as db:
+            require(
+                not db.execute(
+                    """SELECT 1 FROM tasks WHERE account_id=? AND
+                status IN ('running','pending','paused','cooling_down')""",
+                    (aid,),
+                ).fetchone(),
+                "account_busy",
+                409,
+            )
+            require(
+                db.execute(
+                    "UPDATE account_sources SET checked=NULL,generation=generation+1 WHERE id=?",
+                    (aid,),
+                ).rowcount,
+                "account_not_found",
+                404,
+            )
+        return {"reset": True}
+
+    @app.get("/api/cookies")
+    def cookies():
+        with store.connection() as db:
+            return [
+                dict(r)
+                for r in db.execute("""SELECT site,entries,updated,invalid,
+                (SELECT count(*) FROM tasks t WHERE t.site=c.site AND t.auth='cookie'
+                AND status IN ('running','pending','paused','cooling_down')) AS affected
+                FROM site_credentials c""")
+            ]
+
+    @app.post("/api/cookies/import")
+    async def upload(request: Request, site: Site, confirm_count: int | None = None):
+        if request.headers.get("content-type", "").startswith("multipart/form-data"):
+            async with request.form(max_files=1, max_fields=1) as form:
+                f = form.get("file")
+                require(hasattr(f, "read"), "invalid_cookie_file")
+                raw = await f.read(credentials.MAX_SIZE + 1)
+        else:
+            raw = await request.body()
+        return await asyncio.to_thread(credentials.replace, store, site, raw, confirm_count)
+
+    @app.post("/api/cookies/{site}/check")
+    def check(site: Site):
+        with store.connection() as db:
+            cred = credentials.get(db, site)
+            require(cred, "no_credential", 404)
+            return {
+                "valid_entries": len(credentials.load(store, site, cred["revision"])),
+                "invalid": bool(cred["invalid"]),
+                "local_only": True,
+            }
+
+    @app.delete("/api/cookies/{site}")
+    def remove(site: Site, confirm_count: int):
+        return credentials.replace(store, site, None, confirm_count)
+
+    return app
+
+
+app = create_app()

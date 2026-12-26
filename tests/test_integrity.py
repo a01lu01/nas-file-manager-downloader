@@ -1,9 +1,9 @@
-from contextlib import closing
 import hashlib
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 
 from server.app.integrity import sha256_file, verify_sqlite_snapshot
 

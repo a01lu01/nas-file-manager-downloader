@@ -1,4 +1,4 @@
-# Configuration example only. Requires a separately supplied downloader image.
+# Build from the repository root using server/Dockerfile. See docs/backend.md.
 services:
   nfm-downloader:
     image: "${DOWNLOADER_IMAGE:?Set DOWNLOADER_IMAGE}"
@@ -11,6 +11,7 @@ services:
       TZ: Asia/Shanghai
       WEB_PASSWORD_FILE: /run/secrets/downloader_password
       COOKIE_SECURE: "true"
+      WEB_ORIGIN: "${WEB_ORIGIN:?Set the external HTTPS origin}"
     secrets:
       - downloader_password
     volumes:

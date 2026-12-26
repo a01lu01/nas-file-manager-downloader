@@ -1,0 +1,680 @@
+"""Offline acceptance cases. Never send a request to a real site."""
+
+import asyncio
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+import zipfile
+from contextlib import ExitStack
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
+
+import requests
+from fastapi.testclient import TestClient
+from gallery_dl.extractor.twitter import TwitterMediaExtractor
+from PIL import Image
+
+from server.app import credentials, engine, queue, scheduler, storage
+from server.app.db import Store
+from server.app.main import create_app
+from server.app.models import Entry, Fault, bounds
+from server.app.worker import Job, execute
+
+PROJECT = "https://www.artstation.com/artwork/Abc"
+PROFILE = "https://x.com/example/media"
+JAR = b"# Netscape HTTP Cookie File\n#HttpOnly_.x.com\tTRUE\t/\tTRUE\t0\tauth_token\tsynthetic-only\n.x.com\tTRUE\t/\tTRUE\t0\tct0\tcsrf-example\n.x.com\tTRUE\t/\tTRUE\t0\ttwid\tu%3D8\n"
+
+
+def png():
+    output = io.BytesIO()
+    Image.new("RGB", (4, 3), "purple").save(output, format="PNG")
+    return output.getvalue()
+
+
+def response(data, status=200):
+    res = requests.Response()
+    res.status_code = status
+    if not isinstance(data, bytes):
+        data = json.dumps(data).encode()
+        res.headers["Content-Type"] = "application/json"
+    res.raw = io.BytesIO(data)
+    res.headers["Content-Length"] = str(len(data))
+    res.url = "https://www.artstation.com/"
+    return res
+
+
+def asset(n, post=111, at=100, ordinal=1, kind="photo"):
+    return engine.MediaFile(
+        f"{post}_{n}", str(post), "77", at, kind, ordinal, ("https://pbs.twimg.com/media/file.jpg",)
+    )
+
+
+class Source:
+    author = "77"
+    title = "Example"
+    completed = True
+
+    def __init__(self, *items):
+        self.items = items
+        self.opened = []
+
+    def __iter__(self):
+        for item in self.items:
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    def open(self, item):
+        self.opened.append(item.key)
+        return response(png())
+
+
+class Backend(unittest.TestCase):
+    def setUp(self):
+        stack = self.stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.store = Store(root / "config", root / "downloads")
+        self.store.config.mkdir()
+        self.store.root.mkdir()
+        self.password = root / "password"
+        self.password.write_text("test-fixture\n")
+        stack.enter_context(
+            patch.dict(
+                os.environ,
+                WEB_PASSWORD_FILE=str(self.password),
+                COOKIE_SECURE="true",
+                WEB_ORIGIN="",
+            )
+        )
+        self.api = stack.enter_context(
+            TestClient(
+                create_app(self.store, False),
+                base_url="https://testserver",
+                headers={"X-NFM-Request": "1"},
+            )
+        )
+        self.login()
+        self.config = {
+            "channels": {"gallery": {"enabled": True}},
+            "request_interval_ms": 0,
+            "item_interval_ms": 0,
+            "min_free_bytes": 0,
+        }
+        self.configure()
+
+    def login(self):
+        res = self.api.post("/api/auth/login", json={"password": "test-fixture"})
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("HttpOnly", res.headers["set-cookie"])
+        self.assertIn("Secure", res.headers["set-cookie"])
+
+    def configure(self, **extra):
+        self.config.update(extra)
+        self.assertEqual(self.api.put("/api/settings", json=self.config).status_code, 200)
+
+    def add(self, key="a", url=PROJECT, **extra):
+        data = self.api.post("/api/tasks", json={"request_key": key, "url": url, **extra}).json()[
+            "results"
+        ][0]
+        self.assertIn("task_id", data)
+        return data["task_id"]
+
+    def run_job(self, source=None):
+        token = queue.claim(self.store)
+        self.assertIsNotNone(token)
+        Job(self.store, *token).run(source)
+        return self.info(token[0])
+
+    def info(self, tid):
+        return self.api.get("/api/tasks/" + tid).json()
+
+    def act(self, tid, op):
+        return self.api.post("/api/tasks/" + tid + "/" + op)
+
+    def cookie(self):
+        res = self.api.post("/api/cookies/import?site=x", files={"file": ("cookies.txt", JAR)})
+        self.assertEqual(res.status_code, 200, res.text)
+
+    def accounts(self):
+        return self.api.get("/api/gallery/accounts").json()
+
+    def test_auth_csrf_throttle(self):
+        self.assertEqual(
+            self.api.post(
+                "/api/auth/logout", headers={"Origin": "https://invalid.example"}
+            ).status_code,
+            403,
+        )
+        self.assertEqual(self.api.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(self.api.get("/api/tasks").status_code, 401)
+        self.assertEqual(self.api.post("/api/cookies/import?site=x", content=JAR).status_code, 401)
+        self.assertEqual(self.api.get("/api/health").json(), {"status": "ok"})
+        self.api.headers.pop("x-nfm-request")
+        self.assertEqual(self.api.post("/api/auth/login", json={}).status_code, 403)
+        self.api.headers["x-nfm-request"] = "1"
+        for _ in range(10):
+            self.assertEqual(
+                self.api.post("/api/auth/login", json={"password": "bad"}).status_code, 401
+            )
+        self.assertEqual(
+            self.api.post("/api/auth/login", json={"password": "bad"}).status_code, 429
+        )
+
+    def test_empty_password_and_instance_lock(self):
+        with self.assertRaises(BlockingIOError), self.store.owner():
+            self.fail()
+        self.password.write_text("\n")
+        with self.assertRaisesRegex(Fault, "missing_password"), TestClient(create_app(self.store)):
+            self.fail()
+
+    def test_batch_replay_duplicates_and_mixed(self):
+        self.cookie()
+        items = [{"request_key": str(n), "url": PROJECT + str(n)} for n in range(4)]
+        items.extend({"request_key": str(n), "url": f"https://x.com/acct{n}"} for n in range(4, 7))
+        items.extend(
+            [
+                {"request_key": "7", "url": PROJECT, "auth": "cookie"},
+                {"request_key": "8", "url": PROJECT + "0?secret=fake"},
+                {"request_key": "9", "url": "http://127.0.0.1/a"},
+            ]
+        )
+        self.assertEqual(
+            len(self.api.post("/api/resolve", json={"items": items}).json()["results"]), 10
+        )
+        self.assertEqual(self.api.get("/api/tasks").json()["total"], 0)
+        result = self.api.post("/api/tasks", json={"items": items}).json()
+        self.assertEqual(
+            [r.get("status", r.get("error")) for r in result["results"]],
+            ["pending"] * 7 + ["paused", "duplicate", "unsupported_url"],
+        )
+        replay = self.api.post("/api/tasks", json={"items": items}).json()
+        self.assertEqual(result["batch_id"], replay["batch_id"])
+        self.assertEqual(self.api.get("/api/tasks").json()["total"], 8)
+        self.assertEqual(
+            self.api.post("/api/tasks", json={"request_key": "0", "url": PROJECT}).json()[
+                "results"
+            ][0]["error"],
+            "key_conflict",
+        )
+        self.assertEqual(self.api.get("/api/tasks?site=x&keyword=acct&limit=1").json()["total"], 3)
+
+    def test_batch_size(self):
+        items = [{"url": PROJECT + str(i), "request_key": str(i)} for i in range(100)]
+        self.assertEqual(
+            len(self.api.post("/api/tasks", json={"items": items}).json()["results"]), 100
+        )
+        self.assertEqual(self.api.post("/api/tasks", json={"items": items + [{}]}).status_code, 400)
+
+    def test_control_and_rate(self):
+        one, two = self.add(), self.add("b")
+        token = queue.claim(self.store)
+        self.assertIsNone(queue.claim(self.store))
+        job = Job(self.store, *token)
+        for global_limit, channel_limit, expected in (
+            (200, 100, 100),
+            (100, 200, 100),
+            (0, 10, 10),
+            (10, 0, 10),
+            (0, 0, 0),
+        ):
+            self.configure(
+                download_limit_bps=global_limit,
+                channels={"gallery": {"enabled": True, "download_limit_bps": channel_limit}},
+            )
+            job.progress(True)
+            self.assertEqual(job.cfg.limit, expected)
+            self.assertEqual(
+                self.api.get("/api/system/status").json()["channels"]["gallery"][
+                    "effective_limit_bps"
+                ],
+                expected,
+            )
+        self.act(two, "pause")
+        for scope in ("gallery", "global"):
+            self.api.post("/api/system/pause", json={"scope": scope, "paused": True})
+        self.api.post("/api/system/pause", json={"scope": "global", "paused": False})
+        self.assertEqual(self.info(one)["reason"], "system")
+        self.api.post("/api/system/pause", json={"scope": "gallery", "paused": False})
+        self.assertEqual(self.info(one)["status"], "pending")
+        self.assertEqual(self.info(two)["reason"], "user")
+        with self.assertRaisesRegex(Fault, "stopped"):
+            job.phase("downloading")
+        self.configure(channels={})
+        queue.recover(self.store)
+        self.assertEqual(self.info(one)["reason"], "channel_disabled")
+        self.assertEqual(self.act(one, "resume").status_code, 409)
+        self.assertEqual(
+            self.api.post("/api/resolve", json={"url": PROJECT}).json()["results"][0]["error"],
+            "channel_disabled",
+        )
+        self.assertEqual(
+            self.api.put("/api/settings", json={"channels": {"bt": {"enabled": True}}}).status_code,
+            422,
+        )
+        self.configure(channels={"gallery": {"enabled": True}})
+        self.assertIsNone(queue.claim(self.store))
+        self.assertEqual(self.act(one, "resume").status_code, 200)
+
+    def test_cookies_permissions_rotation_and_redaction(self):
+        tid = self.add(url=PROFILE)
+        self.assertEqual(self.info(tid)["reason"], "credential_required")
+        self.cookie()
+        path = next(self.store.cookies.glob("*.txt"))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.api.post("/api/cookies/x/check").json()["valid_entries"], 3)
+        self.act(tid, "resume")
+        token = queue.claim(self.store)
+        self.assertEqual(
+            self.api.post(
+                "/api/cookies/import?site=x", content=JAR.replace(b".x.com", b".bad.site")
+            ).status_code,
+            400,
+        )
+        self.assertTrue(path.exists())
+        self.assertEqual(self.api.post("/api/cookies/import?site=x", content=JAR).status_code, 409)
+        self.assertEqual(
+            self.api.post("/api/cookies/import?site=x&confirm_count=1", content=JAR).status_code,
+            200,
+        )
+        self.assertFalse(path.exists())
+        queue.failure(self.store, *token, Fault("network"))
+        self.assertEqual(self.info(tid)["reason"], "credential_changed")
+        self.assertNotIn("synthetic-only", self.api.get("/api/cookies").text)
+        self.assertNotIn(b"synthetic-only", self.store.db.read_bytes())
+        self.assertEqual(self.api.delete("/api/cookies/x?confirm_count=1").status_code, 200)
+        self.assertEqual(self.act(tid, "resume").status_code, 409)
+
+    def test_site_cooldown_retry_and_bulk(self):
+        self.configure(max_auto_retries=1)
+        one = self.add()
+        self.add("b")
+        other = self.add("c", "https://x.com/example/status/123")
+        token = queue.claim(self.store)
+        queue.failure(self.store, *token, Fault("rate_limited", wait=700))
+        queue.recover(self.store)
+        self.assertGreater(self.info(one)["next_run"], time.time() + 690)
+        self.assertEqual(queue.claim(self.store)[0], other)
+        self.act(other, "cancel")
+        with self.store.connection(True) as db:
+            db.execute("DELETE FROM site_limits")
+            db.execute("UPDATE tasks SET next_run=0")
+        queue.failure(self.store, *queue.claim(self.store), Fault("network"))
+        self.assertEqual(self.info(one)["status"], "failed")
+        res = self.api.post(
+            "/api/tasks/batch",
+            json={"ids": [one, "unknown"], "action": "retry", "confirm_count": 2},
+        ).json()
+        self.assertEqual(
+            res["results"],
+            [{"id": one, "status": "pending"}, {"id": "unknown", "error": "task_not_found"}],
+        )
+
+    def test_disk_and_symlinks(self):
+        for d in ("../config", "/root", "C:\\test", "nested//bad", ".staging", "nested/../a"):
+            res = self.api.post("/api/resolve", json={"url": PROJECT, "target_subdir": d})
+            self.assertIn("error", res.json()["results"][0])
+        (self.store.root / "galleries").symlink_to(self.store.config)
+        self.assertEqual(
+            self.api.post("/api/resolve", json={"url": PROJECT}).json()["results"][0]["error"],
+            "unsafe_path",
+        )
+        (self.store.root / "galleries").unlink()
+        tid = self.add()
+        self.configure(min_free_bytes=2**59)
+        self.assertIsNone(queue.claim(self.store))
+        self.assertEqual(self.info(tid)["reason"], "low_space")
+
+    def test_real_artstation_extractor(self):
+        self.add()
+
+        def fake(adapter, request, **options):
+            if "/projects/" in request.url:
+                return response(
+                    {
+                        "title": "One",
+                        "user": {"username": "demo"},
+                        "description": "ok",
+                        "created_at": "2023-03-05T12:01:00Z",
+                        "assets": [
+                            {
+                                "id": 1,
+                                "has_image": True,
+                                "has_embedded_player": False,
+                                "image_url": "https://cdna.artstation.com/asset.png",
+                            }
+                        ],
+                    }
+                )
+            if "/users/" in request.url:
+                return response({"username": "demo"})
+            self.assertEqual(request.url.split("?")[0], "https://cdna.artstation.com/asset.png")
+            return response(png())
+
+        with patch.object(requests.adapters.HTTPAdapter, "send", fake):
+            info = self.run_job()
+        self.assertEqual(info["counts"], {"published": 1})
+        self.assertTrue((self.store.root / "galleries/artstation/One/0001_1.png").exists())
+
+    def test_real_twitter_extractor(self):
+        self.cookie()
+        self.add(url=PROFILE)
+
+        def tweets(extr):
+            extr._user_obj = {"rest_id": "77"}
+            yield {
+                "id_str": "123",
+                "extended_entities": {
+                    "media": [
+                        {
+                            "id_str": "987",
+                            "type": "photo",
+                            "original_info": {},
+                            "media_url_https": "https://pbs.twimg.com/media/abc.jpg",
+                        }
+                    ]
+                },
+            }
+            extr._update_cursor(None)
+
+        def fake(adapter, request, **kw):
+            self.assertEqual(request.url.split("?")[0], "https://pbs.twimg.com/media/abc")
+            self.assertNotIn("Cookie", request.headers)
+            return response(png())
+
+        with (
+            patch.object(TwitterMediaExtractor, "tweets", tweets),
+            patch.object(
+                TwitterMediaExtractor,
+                "_transform_tweet",
+                return_value={
+                    "tweet_id": 123,
+                    "author": {"id": 77},
+                    "date": datetime(2022, 1, 1, tzinfo=UTC),
+                },
+            ),
+            patch.object(requests.adapters.HTTPAdapter, "send", fake),
+        ):
+            info = self.run_job()
+        self.assertEqual(info["items"][0]["item"], "123_987")
+        self.assertEqual(info["paths"], ["galleries/x/77/123"])
+
+    def test_pack_no_overwrite(self):
+        for n, fmt in enumerate(("zip", "cbz", "folder", "folder")):
+            tid = self.add(str(n), output_format=fmt)
+            result = self.run_job(Source(asset(1), asset(2, ordinal=2)))
+            path = self.store.root / result["paths"][0]
+            if fmt != "folder":
+                with zipfile.ZipFile(path) as archive:
+                    self.assertIsNone(archive.testzip())
+                    self.assertEqual(len(archive.namelist()), 2)
+            self.assertEqual(self.api.delete("/api/tasks/" + tid).status_code, 200)
+            self.assertTrue(path.exists())
+        self.assertEqual(len(list(path.parent.iterdir())), 4)
+
+    def test_restart_before_and_after_publish(self):
+        tid = self.add()
+        token = queue.claim(self.store)
+        with self.assertRaises(Fault):
+            Job(self.store, *token).run(Source(asset(1), Fault("network")))
+        scheduler.startup(self.store)
+        source = Source(asset(1), asset(2, ordinal=2))
+        with (
+            patch.object(storage, "confirm", side_effect=RuntimeError("power loss")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.run_job(source)
+        self.assertEqual(source.opened, ["111_2"])
+        scheduler.startup(self.store)
+        result = self.run_job(Source())
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(self.info(tid)["paths"]), 1)
+
+    def test_full_incremental_range_reset(self):
+        self.cookie()
+        tid = self.add(url=PROFILE)
+        self.run_job(Source(asset(1), asset(2, ordinal=2), asset(1)))
+        self.api.delete("/api/tasks/" + tid)
+        account = self.accounts()[0]
+        aid = account["id"]
+        since = account["last_success_until"]
+        self.add("inc", None, account_id=aid, mode="incremental")
+        token = queue.claim(self.store)
+        until = self.info(token[0])["end"]
+        execute(
+            self.store, *token, Source(asset(4, 222, since), asset(5, 223, since), Fault("network"))
+        )
+        self.assertEqual(self.accounts()[0]["last_success_until"], since)
+        self.act(token[0], "retry")
+        with self.store.connection(True) as db:
+            db.execute("DELETE FROM site_limits")
+        src = Source(asset(4, 222, since), asset(5, 223, since), asset(9, 224, until), asset(1))
+        self.run_job(src)
+        self.assertEqual(src.opened, [])  # previously verified, still staged
+        self.assertEqual(self.info(token[0])["counts"], {"published": 2})
+        self.assertEqual(self.accounts()[0]["last_success_until"], until)
+        self.add("second", None, account_id=aid, mode="incremental")
+        self.assertEqual(self.run_job(Source())["paths"], [])
+        check = self.accounts()[0]["last_success_until"]
+        self.add(
+            "range",
+            None,
+            account_id=aid,
+            mode="range",
+            start="1970-01-01",
+            end="1970-01-01",
+            timezone="UTC",
+        )
+        result = self.run_job(Source(asset(1), asset(2, ordinal=2), asset(99, 233, 86400)))
+        self.assertEqual(result["counts"], {"skipped": 2})
+        self.assertEqual(self.accounts()[0]["last_success_until"], check)
+        self.api.post(f"/api/gallery/accounts/{aid}/reset", json={"confirm": True})
+        self.assertIsNone(self.accounts()[0]["last_success_until"])
+        self.assertTrue((self.store.root / "galleries/x/77/111").is_dir())
+
+    def test_child_runs_offline_and_stops_invalid_credential(self):
+        self.api.post("/api/cookies/import?site=x", content=JAR.splitlines(keepends=True)[1])
+        tid = self.add(url=PROFILE)
+        token = queue.claim(self.store)
+        with (self.store.config / "instance.lock").open() as lock:
+            asyncio.run(
+                asyncio.wait_for(scheduler.child(self.store, lock, asyncio.Event(), token), 10)
+            )
+        self.assertEqual(self.info(tid)["reason"], "credential_unavailable")
+
+    def test_cursor_restart_and_expired_fallback(self):
+        self.cookie()
+        tid = self.add(url=PROFILE)
+        first = Job(self.store, *queue.claim(self.store))
+
+        class PageOne(Source):
+            def __iter__(self):
+                yield asset(1)
+                first.page("opaque-page-two")
+                raise Fault("network")
+
+        with self.assertRaisesRegex(Fault, "network"):
+            first.run(PageOne())
+        self.assertEqual(self.info(tid)["pages"], 1)
+        self.assertIsNone(self.accounts()[0]["last_success_until"])
+        queue.recover(self.store)
+        token = queue.claim(self.store)
+        job = Job(self.store, *token)
+        job.restore_page()
+        self.assertEqual(job.cursor, "opaque-page-two")
+        self.assertEqual(job.visited, {"111_1"})
+        execute(self.store, *token, Source(Fault("unexpected_status")))
+        self.assertEqual(self.info(tid)["reason"], "cursor_expired")
+        self.assertIsNone(self.accounts()[0]["last_success_until"])
+        self.act(tid, "retry")
+        with self.store.connection(True) as db:
+            db.execute("DELETE FROM site_limits")
+        source = Source(asset(1), asset(2, 222))
+        self.run_job(source)
+        self.assertEqual(source.opened, ["222_2"])
+
+    def test_retry_damaged_stage_only(self):
+        tid = self.add()
+        with self.assertRaisesRegex(Fault, "network"):
+            self.run_job(Source(asset(1), asset(2, ordinal=2), Fault("network")))
+        (storage.stage(self.store, tid, "gallery") / "0001_111_1.png").write_bytes(b"bad")
+        scheduler.startup(self.store)
+        source = Source(asset(1), asset(2, ordinal=2), asset(3, ordinal=3))
+        self.run_job(source)
+        self.assertEqual(source.opened, ["111_1", "111_3"])
+
+    def test_resume_auth_and_access_identity(self):
+        self.cookie()
+        tid = self.add(url=PROFILE)
+        self.run_job(Source(asset(1)))
+        account = self.accounts()[0]
+        self.api.post(
+            "/api/cookies/import?site=x&confirm_count=0", content=JAR.replace(b"u%3D8", b"u%3D9")
+        )
+        result = self.api.post(
+            "/api/resolve", json={"mode": "incremental", "account_id": account["id"]}
+        ).json()
+        self.assertEqual(result["results"][0]["error"], "different_identity")
+        self.assertEqual(self.info(tid)["status"], "completed")
+
+    def test_actual_rate_and_hot_reload(self):
+        self.configure(download_limit_bps=800)
+        self.add()
+        job = Job(self.store, *queue.claim(self.store))
+        clock = [1.0]
+
+        def sleep(delay):
+            clock[0] += delay
+            if clock[0] >= 1.5:
+                self.configure(download_limit_bps=1600)
+
+        job.sample = 1.0
+        with (
+            patch("server.app.worker.time.monotonic", side_effect=lambda: clock[0]),
+            patch("server.app.worker.time.sleep", sleep),
+        ):
+            job.pace(100, 1)
+        self.assertAlmostEqual(clock[0], 1.75)
+
+    def test_untrusted_redirect_never_reaches_transport(self):
+        self.add()
+        job = Job(self.store, *queue.claim(self.store))
+        gallery = engine.Gallery(job, [])
+        res = response(b"", 302)
+        res.request = requests.Request("GET", "https://cdna.artstation.com/file.jpg").prepare()
+        res.headers["Location"] = "https://127.0.0.1/private"
+        item = engine.MediaFile(
+            "1", "gallery", "", 0, "photo", 1, ("https://cdna.artstation.com/file.jpg",)
+        )
+        with patch.object(requests.adapters.HTTPAdapter, "send", return_value=res) as transport:
+            with self.assertRaisesRegex(Fault, "blocked_destination"):
+                gallery.open(item)
+            self.assertEqual(transport.call_count, 1)
+        gallery.media.close()
+
+    def test_artstation_album_page_failure_and_success(self):
+        tid = self.add(url="https://www.artstation.com/demo/albums/12")
+        missing = True
+
+        def fake(adapter, request, **options):
+            if "quick.json" in request.url:
+                return response({"albums_with_community_projects": [{"id": 12, "title": "Demo"}]})
+            if "projects.json" in request.url:
+                second = "page=2" in request.url
+                if second and missing:
+                    return response(b"", 503)
+                return response(
+                    {"data": [{"hash_id": "Two" if second else "One"}], "total_count": 2}
+                )
+            if "/projects/" in request.url:
+                number = 2 if "Two.json" in request.url else 1
+                return response(
+                    {
+                        "title": "Title",
+                        "user": {"username": "demo"},
+                        "description": "ok",
+                        "created_at": "2023-03-05T12:01:00Z",
+                        "assets": [
+                            {
+                                "id": number,
+                                "has_image": True,
+                                "has_embedded_player": False,
+                                "image_url": "https://cdna.artstation.com/asset.png",
+                            }
+                        ],
+                    }
+                )
+            return response(png())
+
+        with patch.object(requests.adapters.HTTPAdapter, "send", fake):
+            execute(self.store, *queue.claim(self.store))
+            result = self.info(tid)
+            self.assertEqual(result["status"], "cooling_down")
+            self.assertEqual(result["counts"], {"verified": 1})
+            self.assertFalse(result["paths"])
+            self.act(tid, "retry")
+            with self.store.connection(True) as db:
+                db.execute("DELETE FROM site_limits")
+            missing = False
+            result = self.run_job()
+            self.assertEqual(result["counts"], {"published": 2})
+            self.assertEqual(result["pages"], 2)
+
+
+class Boundaries(unittest.TestCase):
+    def test_destinations_and_cookie_scopes(self):
+        for ip in (
+            "127.0.0.1",
+            "192.168.0.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "224.0.0.1",
+        ):
+            with self.assertRaises(Fault):
+                engine.public_sockets("socket.connect", (None, (ip, 443)))
+        for url in (
+            "https://x.com:444",
+            "https://x.com@localhost/",
+            "http://x.com",
+            "https://x.com.bad.test/",
+        ):
+            with self.assertRaises(Fault):
+                engine.check_url("x", url, False)
+        u = engine.check_url("x", "https://api.x.com/i/api", False)
+        self.assertFalse(engine.matches("x.com", "/", u))
+        self.assertTrue(engine.matches(".x.com", "/i", u))
+        self.assertFalse(engine.matches(".x.com", "/i/a", u))
+        with self.assertRaises(Fault):
+            credentials.parse("x", JAR.replace(b"\t0\t", b"\t1\t"))
+
+    def test_media_and_error_types(self):
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "media"
+            p.write_bytes(b"<html>login</html>")
+            for kind in ("photo", "video"):
+                with self.assertRaises(Fault):
+                    storage.check_media(p, kind)
+            p.write_bytes(b"".join(b"\0\0\0\x09" + k + b"x" for k in (b"ftyp", b"moov", b"mdat")))
+            self.assertEqual(storage.check_media(p, "video"), "mp4")
+        for code, error in (
+            (401, "credential_invalid"),
+            (403, "access_denied"),
+            (429, "rate_limited"),
+            (503, "network"),
+        ):
+            with self.assertRaisesRegex(Fault, error):
+                engine.status_error(response(b"", code), True)
+
+    def test_range(self):
+        self.assertEqual(
+            bounds(Entry(mode="range", start="1970-01-01", end="1970-01-01")), (-28800, 57600)
+        )
+        for start, end in (("2024-02-03", "2024-02-01"), ("2024-01-02T08:00", "2024-01-02T08:00")):
+            with self.assertRaises(Fault):
+                bounds(Entry(mode="range", start=start, end=end))
