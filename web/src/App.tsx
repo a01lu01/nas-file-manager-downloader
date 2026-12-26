@@ -11,7 +11,6 @@ import { applyTheme, initialTheme, type ThemeMode } from '../lib/theme.mjs';
 import { api, setUnauthorizedHandler } from './api/client';
 import { AddGalleryModal } from './components/AddGalleryModal';
 import { Brand } from './components/Brand';
-import { LanguageSelect, ThemeToggle } from './components/Controls';
 import { TaskDetailModal } from './components/TaskDetailModal';
 import {
   I18nContext,
@@ -268,10 +267,6 @@ export function App() {
             </nav>
 
             <div className="sidebar-footer">
-              <div className="sidebar-controls">
-                <LanguageSelect />
-                <ThemeToggle theme={theme} onToggle={toggleTheme} />
-              </div>
               <div className="sidebar-identity">
                 <span className="sidebar-identity-name">{i18nValue.t('app.admin')}</span>
                 <button
@@ -332,6 +327,8 @@ export function App() {
               {page === 'settings' ? (
                 <SettingsPage
                   systemStatus={systemStatus}
+                  theme={theme}
+                  onToggleTheme={toggleTheme}
                   onSettingsSaved={(cfg, sys) => {
                     if (sys) {
                       setSystemStatus(sys);

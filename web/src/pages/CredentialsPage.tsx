@@ -17,10 +17,23 @@ import { useI18n } from '../i18n';
 import type { SiteCredentialSummary, SiteKey } from '../types';
 import { formatBytes, formatTimestamp } from '../utils/format';
 import { useSites } from '../site-context';
-import { detectCookieSite, siteName, visibleSites } from '../utils/sites';
+import {
+  extractSiteCookies,
+  type SiteCookieMatch,
+  siteName,
+  visibleSites,
+} from '../utils/sites';
 
 interface CredentialsPageProps {
   galleryEnabled: boolean;
+}
+
+interface ParsedImportState {
+  sourceName: string;
+  sourceSize: number;
+  matches: SiteCookieMatch[];
+  ignoredCount: number;
+  selectedSites: SiteKey[];
 }
 
 export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
@@ -34,9 +47,9 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
   const [notice, setNotice] = useState<string | null>(null);
 
   // Upload modal state
-  // null closes the modal. An empty key enables local detection across all sites.
+  // null closes the modal. An empty key enables full-browser split import across all sites.
   const [uploadSite, setUploadSite] = useState<SiteKey | null>(null);
-  const [selection, setSelection] = useState<{ file: File; site: SiteKey } | null>(null);
+  const [parsedImport, setParsedImport] = useState<ParsedImportState | null>(null);
   const [detecting, setDetecting] = useState(false);
   const readId = useRef(0);
   const [uploadErr, setUploadErr] = useState<string | null>(null);
@@ -72,7 +85,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
   const openUpload = (site: SiteKey | null) => {
     readId.current += 1;
     setUploadSite(site);
-    setSelection(null);
+    setParsedImport(null);
     setDetecting(false);
     setIsDragging(false);
     setUploadErr(null);
@@ -81,36 +94,94 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
   const selectFile = async (file: File | null) => {
     if (busy || !file || uploadSite === null) return;
     const id = ++readId.current;
-    setSelection(null);
+    setParsedImport(null);
     setUploadErr(null);
     setDetecting(true);
-    const result = await detectCookieSite(file, sites, uploadSite);
+    const result = await extractSiteCookies(file, sites, uploadSite || undefined);
     if (readId.current !== id) return;
     setDetecting(false);
-    if (result.site) setSelection({ site: result.site, file });
-    else setUploadErr(tCode(result.error));
+    if (result.error || !result.matches) {
+      setUploadErr(tCode(result.error ?? 'invalid_cookie_file'));
+      return;
+    }
+    const selectable = result.matches.filter((m) => !m.oversized).map((m) => m.site);
+    setParsedImport({
+      sourceName: file.name,
+      sourceSize: file.size,
+      matches: result.matches,
+      ignoredCount: result.ignoredCount,
+      selectedSites: selectable,
+    });
+  };
+
+  const toggleSelectedSite = (site: SiteKey) => {
+    setParsedImport((prev) => {
+      if (!prev) return prev;
+      const exists = prev.selectedSites.includes(site);
+      return {
+        ...prev,
+        selectedSites: exists
+          ? prev.selectedSites.filter((s) => s !== site)
+          : [...prev.selectedSites, site],
+      };
+    });
   };
 
   const submitUpload = async () => {
-    if (!selection || busy || detecting) return;
+    if (!parsedImport || busy || detecting) return;
+    const chosen = parsedImport.matches.filter(
+      (m) => !m.oversized && parsedImport.selectedSites.includes(m.site)
+    );
+    if (!chosen.length) return;
     setBusy(true);
     setUploadErr(null);
-    try {
-      const { site, file } = selection;
-      const res = await api.importCookie(site, file, bySite.get(site)?.affected);
-      setNotice(
-        t('cred.importSuccess', {
-          site: siteName(sites, site),
-          affected: res.affected,
-        })
-      );
-      openUpload(null);
-      await fetchCookies();
-    } catch (err) {
-      setUploadErr(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
-    } finally {
-      setBusy(false);
+    setError(null);
+    setNotice(null);
+
+    if (chosen.length === 1) {
+      const target = chosen[0];
+      try {
+        const res = await api.importCookie(
+          target.site,
+          target.file,
+          bySite.get(target.site)?.affected
+        );
+        setNotice(
+          t('cred.importSuccess', {
+            site: siteName(sites, target.site),
+            affected: res.affected,
+          })
+        );
+        openUpload(null);
+        await fetchCookies();
+      } catch (err) {
+        setUploadErr(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+      } finally {
+        setBusy(false);
+      }
+      return;
     }
+
+    let ok = 0;
+    const failures: string[] = [];
+    for (const target of chosen) {
+      try {
+        await api.importCookie(target.site, target.file, bySite.get(target.site)?.affected);
+        ok += 1;
+      } catch (err) {
+        const reason = err instanceof ApiError ? tCode(err.code) : tCode('network_error');
+        failures.push(t('cred.splitItemFailed', { site: siteName(sites, target.site), reason }));
+      }
+    }
+    if (ok > 0) {
+      setNotice(t('cred.splitResultSummary', { ok, fail: failures.length }));
+    }
+    if (failures.length > 0) {
+      setError(failures.join(' / '));
+    }
+    openUpload(null);
+    await fetchCookies();
+    setBusy(false);
   };
 
   const handleCheck = async (site: SiteKey) => {
@@ -195,8 +266,13 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
     setBusy(false);
   };
 
-  const uploadKey = selection?.site || uploadSite;
-  const uploadExisting = uploadKey ? bySite.get(uploadKey) : undefined;
+  const isSingleMode = Boolean(uploadSite);
+  const singleExisting = uploadSite ? bySite.get(uploadSite) : undefined;
+  const selectedCount = parsedImport
+    ? parsedImport.matches.filter(
+        (m) => !m.oversized && parsedImport.selectedSites.includes(m.site)
+      ).length
+    : 0;
   const cards = visibleSites(sites, showAllSites, [...bySite.keys()]);
 
   return (
@@ -354,10 +430,10 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
       <Modal
         open={uploadSite !== null}
         title={
-          uploadKey
+          isSingleMode && uploadSite
             ? t('cred.uploadTitle', {
-                action: uploadExisting ? t('cred.replaceBtn') : t('cred.importBtn'),
-                site: siteName(sites, uploadKey),
+                action: singleExisting ? t('cred.replaceBtn') : t('cred.importBtn'),
+                site: siteName(sites, uploadSite),
               })
             : t('cred.autoImport')
         }
@@ -375,27 +451,41 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
             <button
               type="button"
               className="primary"
-              disabled={busy || detecting || !selection}
+              disabled={busy || detecting || selectedCount === 0}
               onClick={() => void submitUpload()}
             >
-              {busy ? t('common.saving') : t('common.confirm')}
+              {busy
+                ? t('common.saving')
+                : selectedCount > 1
+                  ? t('cred.splitImportBtn', { count: selectedCount })
+                  : t('common.confirm')}
             </button>
           </>
         }
       >
         <ErrorMessage message={uploadErr} onDismiss={() => setUploadErr(null)} />
         <p className="muted" role="status">
-          {detecting ? t('common.loading') : selection
-            ? t('cred.detected', { site: siteName(sites, selection.site) })
-            : t('cred.detectHint')}
+          {detecting
+            ? t('common.loading')
+            : parsedImport
+              ? parsedImport.matches.length === 1 && isSingleMode
+                ? t('cred.detected', {
+                    site: siteName(sites, parsedImport.matches[0].site),
+                    entries: parsedImport.matches[0].entries,
+                  })
+                : t('cred.splitPreviewSummary', {
+                    count: parsedImport.matches.length,
+                    ignored: parsedImport.ignoredCount,
+                  })
+              : t('cred.detectHint')}
         </p>
 
-        {uploadExisting && uploadExisting.affected > 0 ? (
+        {isSingleMode && singleExisting && singleExisting.affected > 0 ? (
           <div className="dl-banner dl-banner-warn" style={{ marginBottom: 14 }}>
             <div className="dl-banner-content">
               <ShieldAlert size={17} aria-hidden="true" />
               <span>
-                {t('cred.uploadReplaceWarn', { count: uploadExisting.affected })}
+                {t('cred.uploadReplaceWarn', { count: singleExisting.affected })}
               </span>
             </div>
           </div>
@@ -420,7 +510,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".txt,text/plain"
+            accept=".txt,.json,text/plain,application/json"
             style={{ display: 'none' }}
             onChange={(e) => {
               void selectFile(e.target.files?.[0] ?? null);
@@ -435,15 +525,66 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
           >
             {t('cred.uploadChooseFile')}
           </button>
-          {selection ? (
+          {parsedImport ? (
             <strong style={{ fontSize: 13 }}>
               {t('cred.uploadSelectedFile', {
-                name: selection.file.name,
-                size: formatBytes(selection.file.size),
+                name: parsedImport.sourceName,
+                size: formatBytes(parsedImport.sourceSize),
               })}
             </strong>
           ) : null}
         </div>
+
+        {parsedImport && (!isSingleMode || parsedImport.matches.some((m) => m.oversized)) ? (
+          <div className="cred-split-list">
+            {parsedImport.matches.map((match) => {
+              const existing = bySite.get(match.site);
+              const checked = !match.oversized && parsedImport.selectedSites.includes(match.site);
+              return (
+                <div
+                  key={match.site}
+                  className={`cred-split-item${checked ? ' is-selected' : ''}`}
+                >
+                  <label className="cred-split-left">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy || match.oversized}
+                      onChange={() => toggleSelectedSite(match.site)}
+                    />
+                    <div className="cred-split-meta">
+                      <strong>{siteName(sites, match.site)}</strong>
+                      <span className="muted">
+                        {t('cred.splitEntriesCount', { count: match.entries })} ·{' '}
+                        {formatBytes(match.file.size)}
+                      </span>
+                      {match.oversized ? (
+                        <span className="status status-failed">
+                          {tCode('site_cookie_too_large')}
+                        </span>
+                      ) : null}
+                    </div>
+                  </label>
+                  <div className="cred-split-tags">
+                    <span className={`status${existing ? ' status-cooling' : ' status-completed'}`}>
+                      {existing ? t('cred.splitActionReplace') : t('cred.splitActionNew')}
+                    </span>
+                    {existing && existing.affected > 0 ? (
+                      <span className="status status-paused">
+                        {t('cred.splitAffectedTag', { count: existing.affected })}
+                      </span>
+                    ) : null}
+                    {existing && existing.waiting_auth > 0 ? (
+                      <span className="status status-running">
+                        {t('cred.splitWaitingTag', { count: existing.waiting_auth })}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
       </Modal>
 
       <ConfirmModal

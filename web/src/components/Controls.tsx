@@ -57,6 +57,37 @@ export function ThemeToggle({ theme, onToggle }: ThemeToggleProps) {
   );
 }
 
+interface SwitchProps {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled?: boolean;
+  label?: string;
+  statusLabel?: string;
+  id?: string;
+}
+
+export function Switch({ checked, onChange, disabled, label, statusLabel, id }: SwitchProps) {
+  return (
+    <span className="nfm-switch-wrap">
+      <button
+        id={id}
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        disabled={disabled}
+        className={`nfm-switch${checked ? ' is-checked' : ''}`}
+        onClick={() => {
+          if (!disabled) onChange(!checked);
+        }}
+      >
+        <span className="nfm-switch-thumb" aria-hidden="true" />
+      </button>
+      {statusLabel ? <span className="nfm-switch-status">{statusLabel}</span> : null}
+    </span>
+  );
+}
+
 export function StatusBadge({ status }: { status: TaskStatus }) {
   const { t } = useI18n();
   const cls =

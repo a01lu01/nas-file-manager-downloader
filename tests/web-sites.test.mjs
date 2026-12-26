@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { api } from '../web/src/api/client.ts';
 import {
-  detectCookieSite, optionalCookie, siteName, validSites, visibleSites,
+  detectCookieSite, extractSiteCookies, optionalCookie, siteName, validSites, visibleSites,
 } from '../web/src/utils/sites.ts';
 
 const gallery = {
@@ -74,4 +74,56 @@ test('cookie detection rejects mixed, ambiguous, malformed and oversized inputs'
   }
   assert.deepEqual(await detectCookieSite(file('a'.repeat(512 * 1024 + 1)), sites),
     { error: 'file_too_large' });
+});
+
+test('full-browser cookie extraction splits supported sites and strips unrelated domains locally', async (t) => {
+  t.mock.method(globalThis, 'fetch', assert.fail);
+  const future = 1893456000;
+  const raw = [
+    '\uFEFF# Netscape HTTP Cookie File',
+    `#HttpOnly_.GALLERY.EXAMPLE\ttrue\t/\ttrue\t${future}.5\tauth\ttoken==`,
+    `www.gallery.example\tfalse\t/\tFALSE\t-1\ttwid\t"u=42"`,
+    `.another.example\tTRUE\t/\tTRUE\t${future * 1000}\tsid\tval=1`,
+    '.bank.invalid\tTRUE\t/\tTRUE\t0\tsecret\tnever-upload',
+    '.gallery.example\tTRUE\t/\tTRUE\t100\told\texpired',
+  ].join('\r\n');
+  const res = await extractSiteCookies(file(raw), sites, undefined, 1700000000);
+  assert.equal(res.error, undefined);
+  assert.equal(res.ignoredCount, 1);
+  assert.equal(res.expiredCount, 1);
+  assert.equal(res.matches.length, 2);
+  const first = res.matches.find((m) => m.site === 'example');
+  const second = res.matches.find((m) => m.site === 'another');
+  assert.equal(first.entries, 2);
+  assert.equal(second.entries, 1);
+  const firstText = await first.file.text();
+  assert.ok(firstText.includes('token=='));
+  assert.ok(firstText.includes('"u=42"'));
+  assert.ok(!firstText.includes('bank.invalid'));
+  assert.ok(!firstText.includes('never-upload'));
+  assert.ok(!firstText.includes('another.example'));
+});
+
+test('full-browser cookie extraction supports JSON array format and rejects invalid chars', async () => {
+  const payload = JSON.stringify([
+    { domain: '.gallery.example', hostOnly: false, path: '/', secure: true, httpOnly: true, expirationDate: 1893456000.2, name: 'k', value: 'v=1==' },
+    { domain: '.unrelated.invalid', path: '/', name: 'drop', value: 'secret' },
+  ]);
+  const res = await extractSiteCookies(new File([payload], 'cookies.json'), sites, undefined, 1700000000);
+  assert.equal(res.error, undefined);
+  assert.equal(res.ignoredCount, 1);
+  assert.equal(res.matches.length, 1);
+  assert.equal(res.matches[0].site, 'example');
+  const out = await res.matches[0].file.text();
+  assert.ok(out.includes('v=1=='));
+  assert.ok(!out.includes('unrelated.invalid'));
+
+  const badVal = file('.gallery.example\tTRUE\t/\tTRUE\t0\tk\ta;b');
+  assert.deepEqual(await extractSiteCookies(badVal, sites, undefined, 1700000000), {
+    error: 'invalid_cookie_chars',
+  });
+  const noMatch = file('.unrelated.invalid\tTRUE\t/\tTRUE\t0\tk\tv');
+  assert.deepEqual(await extractSiteCookies(noMatch, sites, undefined, 1700000000), {
+    error: 'no_supported_site_cookies',
+  });
 });

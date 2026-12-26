@@ -35,9 +35,9 @@ const en: Record<MessageKey, string> = {
   'common.logout': 'Sign out',
 
   // Navigation
-  'nav.queue': 'Queue',
+  'nav.queue': 'Home',
   'nav.history': 'History',
-  'nav.credentials': 'Site Auth',
+  'nav.credentials': 'Auth',
   'nav.settings': 'Settings',
 
   // Login
@@ -96,7 +96,7 @@ const en: Record<MessageKey, string> = {
   'itemState.failed': 'Failed',
 
   // Queue page
-  'queue.title': 'Download Queue',
+  'queue.title': 'Home',
   'queue.addGallery': 'Add Gallery',
   'queue.heroDesc': 'Serial gallery worker with resumable progress, site cooldowns, and two-tier rate limits.',
   'queue.connected': 'Connected',
@@ -230,7 +230,7 @@ const en: Record<MessageKey, string> = {
   'detail.loadMore': 'Load more',
 
   // History page
-  'history.title': 'Download History',
+  'history.title': 'History',
   'history.tabTasks': 'Tasks',
   'history.tabAccounts': 'Account Media',
   'history.filterSearch': 'Keyword (URL / handle)',
@@ -280,8 +280,8 @@ const en: Record<MessageKey, string> = {
   'accounts.continuedNotice': 'Requested continuation for @{handle}.',
 
   // Credentials page
-  'cred.title': 'Site Authorization',
-  'cred.desc': 'Accepts single-site Netscape cookies.txt exported by you (max 512 KiB). Stored privately in the config volume; public tasks never attach cookies.',
+  'cred.title': 'Auth',
+  'cred.desc': 'Accepts single-site or full-browser Netscape (.txt) and JSON cookie exports. Unrelated domains are stripped locally in your browser before upload. Stored privately in the config volume; public tasks never attach cookies.',
   'cred.statusEmpty': 'Not imported',
   'cred.statusImported': 'Imported (unverified)',
   'cred.statusVerified': 'Verified recently',
@@ -295,15 +295,24 @@ const en: Record<MessageKey, string> = {
   'cred.affectedTasks': 'Affected auth tasks',
   'cred.waitingAuthTasks': 'Paused awaiting auth',
   'cred.importBtn': 'Import',
-  'cred.autoImport': 'Detect site and import',
-  'cred.detectHint': 'Your browser checks domains locally. The file is uploaded only after you confirm.',
-  'cred.detected': 'The file matches {site}. Check the site before confirming the upload.',
+  'cred.autoImport': 'Smart Import',
+  'cred.detectHint': 'Supports single-site or full-browser Netscape (.txt) and JSON cookie files. Your browser splits supported sites locally and drops all unrelated domains before upload.',
+  'cred.detected': 'Extracted {entries} valid cookie(s) for {site}. Review before confirming upload.',
+  'cred.splitPreviewSummary': 'Matched {count} supported site(s) ({ignored} unrelated domain entries filtered locally and will not be uploaded).',
+  'cred.splitEntriesCount': '{count} valid cookies',
+  'cred.splitActionNew': 'New auth',
+  'cred.splitActionReplace': 'Replace auth',
+  'cred.splitAffectedTag': 'Pauses {count} task(s)',
+  'cred.splitWaitingTag': '{count} awaiting auth',
+  'cred.splitImportBtn': 'Import ({count} sites)',
+  'cred.splitResultSummary': 'Import complete: {ok} site(s) saved, {fail} failed.',
+  'cred.splitItemFailed': '{site}: {reason}',
   'cred.replaceBtn': 'Replace',
   'cred.checkBtn': 'Check local',
   'cred.removeBtn': 'Remove',
   'cred.restoreBtn': 'Resume waiting tasks ({count})',
   'cred.uploadTitle': '{action} · {site}',
-  'cred.uploadDropHint': 'Choose or drop a single-site Netscape cookies.txt file (≤ 512 KiB)',
+  'cred.uploadDropHint': 'Choose or drop a Netscape cookies.txt or browser-exported JSON file',
   'cred.uploadChooseFile': 'Choose file',
   'cred.uploadSelectedFile': 'Selected: {name} ({size})',
   'cred.uploadReplaceWarn': 'Replacing pauses {count} active/paused cookie task(s) on this site until you manually resume them.',
@@ -318,7 +327,10 @@ const en: Record<MessageKey, string> = {
   'cred.restoreSuccess': 'Resumed {ok} task(s); {fail} skipped or failed.',
 
   // Settings page
-  'settings.title': 'Download Settings',
+  'settings.title': 'Settings',
+  'settings.appearanceTitle': 'Appearance & Language',
+  'settings.appearanceDesc': 'Changes apply immediately and are saved locally in this browser.',
+  'settings.themeLabel': 'Theme',
   'settings.bandwidthTitle': 'Bandwidth Limits',
   'settings.bandwidthDesc': 'Global and gallery limits apply together using the lower non-zero value; 0 means unlimited at that tier.',
   'settings.globalLimit': 'Global download limit',
@@ -431,7 +443,12 @@ const en: Record<MessageKey, string> = {
   'code.invalid_state': 'Action not allowed in the current task state.',
   'code.task_not_found': 'Task not found or already deleted.',
   'code.no_credential': 'No credential imported for this site.',
-  'code.invalid_cookie_file': 'Invalid cookie file. Provide a standard 7-column Netscape cookies.txt.',
+  'code.invalid_cookie_file': 'Invalid cookie file. Provide a Netscape 7-column cookies.txt or browser JSON export.',
+  'code.invalid_cookie_encoding': 'Invalid cookie file encoding. Provide a UTF-8 text or JSON file.',
+  'code.invalid_cookie_structure': 'Invalid cookie file structure. Provide a standard 7-column Netscape file or JSON array.',
+  'code.invalid_cookie_chars': 'Cookie contains illegal characters (such as semicolons, spaces, or control characters).',
+  'code.no_supported_site_cookies': 'No valid cookies for any supported site were found in this file.',
+  'code.site_cookie_too_large': 'Extracted cookies for this site exceed the 512 KiB limit.',
   'code.ambiguous_cookie_site': 'This file matches more than one site. Import it from the intended site card.',
   'code.cookie_unsupported': 'This site does not support cookie authorization.',
   'code.unsupported_site': 'Site unavailable. Refresh the site list.',
