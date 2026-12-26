@@ -9,7 +9,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlsplit
 
 import requests
-from gallery_dl import extractor
+from gallery_dl import extractor, util
 
 from . import sites
 from .extractors import MediaFile, numeric
@@ -208,6 +208,7 @@ class Gallery:
         self.warnings.failed = False
         self.media = requests.Session()
         self.media.trust_env = False
+        self.media.headers["User-Agent"] = util.USERAGENT_FIREFOX
         self.definition = sites.get(self.task["site"])
         gate_jar = jar if self.definition.transport.handoff else []
         self.media_adapter = Adapter(job, gate_jar, True)
@@ -257,12 +258,23 @@ class Gallery:
         extr.log.addHandler(self.warnings)
         extr.log.propagate = False
         try:
-            with requests.Session() as session:
+            init_session = getattr(extr, "_init_session", None)
+            if callable(init_session):
+                init_session()
+            session = (
+                extr.session
+                if isinstance(getattr(extr, "session", None), requests.Session)
+                else requests.Session()
+            )
+            with session:
                 session.trust_env = False
-                session.adapters.pop("http://")
+                session.adapters.pop("http://", None)
                 metadata = Adapter(self.job, self.jar, False)
                 session.mount("https://", metadata)
                 extr.session = session
+                ua = session.headers.get("User-Agent")
+                if ua:
+                    self.media.headers["User-Agent"] = ua
                 if site.prepare_session:
                     site.prepare_session(session, self.jar)
                 extr.initialize()

@@ -229,3 +229,55 @@ class SiteTransport(unittest.TestCase):
         ):
             list(self.gallery)
         extr.initialize.assert_not_called()
+
+    def test_real_extractors_keep_browser_headers_and_strict_adapter(self):
+        cases = (
+            ("x", "account", "https://x.com/example/media"),
+            ("artstation", "project", "https://www.artstation.com/artwork/Abc"),
+        )
+        for site_key, kind, url in cases:
+            with self.subTest(site=site_key):
+                captured = {}
+                original = sites.get(site_key)
+
+                def fake_extract(gallery, extr, captured=captured):
+                    captured["session"] = extr.session
+                    captured["ua"] = extr.session.headers.get("User-Agent", "")
+                    captured["media_ua"] = gallery.media.headers.get("User-Agent", "")
+                    captured["trust_env"] = extr.session.trust_env
+                    captured["https_adapter"] = extr.session.adapters.get("https://")
+                    captured["has_http"] = "http://" in extr.session.adapters
+                    gallery.completed = True
+                    return iter(())
+
+                patched = replace(original, extract=fake_extract)
+                job = SimpleNamespace(
+                    task={"site": site_key, "url": url, "kind": kind, "revision": None},
+                    cursor=None,
+                    before_request=Mock(),
+                )
+                with (
+                    patch.object(
+                        sites,
+                        "REGISTRY",
+                        sites.registry(
+                            *(patched if s.key == site_key else s for s in sites.REGISTRY.values())
+                        ),
+                    ),
+                    patch.object(
+                        requests.adapters.HTTPAdapter,
+                        "send",
+                        side_effect=AssertionError("unexpected network"),
+                    ),
+                ):
+                    gallery = engine.Gallery(job, [])
+                    try:
+                        self.assertEqual(list(gallery), [])
+                    finally:
+                        gallery.media.close()
+                self.assertIn("Mozilla/", captured["ua"])
+                self.assertFalse(captured["ua"].startswith("python-requests"))
+                self.assertEqual(captured["media_ua"], captured["ua"])
+                self.assertFalse(captured["trust_env"])
+                self.assertIsInstance(captured["https_adapter"], engine.Adapter)
+                self.assertFalse(captured["has_http"])

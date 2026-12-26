@@ -19,7 +19,7 @@ class CredentialsParseTests(unittest.TestCase):
             f".{HOST}\tTRUE\t/\tTRUE\t{FUTURE}\ttwid\t\"u=123456789\"\n"
             f".{HOST}\tTRUE\t/\tTRUE\t0\tpersonalization_id\t\"v1_abcDEF+/==\"\n"
             f".{HOST}\tTRUE\t/\tTRUE\t0\tempty_val\t\n"
-        ).encode("utf-8")
+        ).encode()
         jar = credentials.parse("x", raw, as_of=AS_OF)
         self.assertEqual(len(jar), 4)
         self.assertEqual(jar[0][2:4], ("auth_token", "abc123=="))
@@ -33,7 +33,7 @@ class CredentialsParseTests(unittest.TestCase):
             f".{HOST}\tfalse\t/\tTRUE\t{FUTURE * 1000 + 456}\tms_exp\tval=2\n"
             f".{HOST}\tTRUE\t/\ttrue\t-1\tneg_session\tval=3\n"
             f".{HOST}\tTRUE\t/\tfalse\t\tempty_session\tval=4\n"
-        ).encode("utf-8")
+        ).encode()
         jar = credentials.parse("x", raw, as_of=AS_OF)
         self.assertEqual(
             jar,
@@ -74,7 +74,7 @@ class CredentialsParseTests(unittest.TestCase):
                 "value": "old",
             },
         ]
-        jar = credentials.parse("x", json.dumps(payload).encode("utf-8"), as_of=AS_OF)
+        jar = credentials.parse("x", json.dumps(payload).encode(), as_of=AS_OF)
         self.assertEqual(
             jar,
             [
@@ -88,16 +88,16 @@ class CredentialsParseTests(unittest.TestCase):
             credentials.parse("x", f"\xff\xfe.{HOST}\tTRUE\t/\tTRUE\t0\ta\tb".encode("latin1"), as_of=AS_OF)
 
         for bad_val in ("a;b", "a b", "a\x00b", "a\x7fb"):
-            raw = f".{HOST}\tTRUE\t/\tTRUE\t0\tname\t{bad_val}".encode("utf-8")
+            raw = f".{HOST}\tTRUE\t/\tTRUE\t0\tname\t{bad_val}".encode()
             with self.subTest(bad_val=bad_val), self.assertRaisesRegex(Fault, "invalid_cookie_chars"):
                 credentials.parse("x", raw, as_of=AS_OF)
 
         for bad_line in (
             b"",
             b"# comment only\n",
-            f".{HOST}\tTRUE\t/\tTRUE\t0\tonly_six".encode("utf-8"),
-            f".{HOST}\tMAYBE\t/\tTRUE\t0\tname\tval".encode("utf-8"),
-            f".{HOST}\tTRUE\t/\tTRUE\tnotanumber\tname\tval".encode("utf-8"),
+            f".{HOST}\tTRUE\t/\tTRUE\t0\tonly_six".encode(),
+            f".{HOST}\tMAYBE\t/\tTRUE\t0\tname\tval".encode(),
+            f".{HOST}\tTRUE\t/\tTRUE\tnotanumber\tname\tval".encode(),
             b"[]",
             b"[123]",
         ):
@@ -117,7 +117,7 @@ class CredentialsParseTests(unittest.TestCase):
             )
 
         with self.assertRaisesRegex(Fault, "cookie_expired"):
-            credentials.parse("x", f".{HOST}\tTRUE\t/\tTRUE\t100\ta\tb".encode("utf-8"), as_of=AS_OF)
+            credentials.parse("x", f".{HOST}\tTRUE\t/\tTRUE\t100\ta\tb".encode(), as_of=AS_OF)
 
 
 if __name__ == "__main__":
