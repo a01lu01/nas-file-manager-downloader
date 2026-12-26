@@ -1,0 +1,35 @@
+# Configuration example only. Requires a separately supplied downloader image.
+services:
+  nfm-downloader:
+    image: "${DOWNLOADER_IMAGE:?Set DOWNLOADER_IMAGE}"
+    pull_policy: never
+    restart: unless-stopped
+    user: "${DOWNLOADER_UID:?Set DOWNLOADER_UID}:${DOWNLOADER_GID:?Set DOWNLOADER_GID}"
+    ports:
+      - "127.0.0.1:${DOWNLOADER_PORT:-8080}:8080"
+    environment:
+      TZ: Asia/Shanghai
+      WEB_PASSWORD_FILE: /run/secrets/downloader_password
+      COOKIE_SECURE: "true"
+    secrets:
+      - downloader_password
+    volumes:
+      - ./config:/data/config
+      - ./downloads:/data/downloads
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+secrets:
+  downloader_password:
+    file: ./secrets/downloader_password

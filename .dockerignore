@@ -1,0 +1,24 @@
+# Repository-root build context. Only include service code and local Web assets.
+**
+!server/
+!server/Dockerfile
+!server/requirements.txt
+!server/app/
+!server/app/**/*.py
+!web/
+!web/assets/
+!web/assets/*.png
+!web/styles/
+!web/styles/*.css
+!web/lib/
+!web/lib/*.mjs
+!web/*.html
+!web/*.js
+!web/*.mjs
+**/__pycache__/
+**/.env*
+**/secrets/
+**/cookies/
+**/.staging/
+**/downloads/
+**/node_modules/

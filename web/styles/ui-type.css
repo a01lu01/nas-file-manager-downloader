@@ -1,0 +1,47 @@
+/* NFM 字号、图标和任务标题布局，按类使用。 */
+:root {
+  --ui-heading: 18px;
+  --ui-title: 16px;
+  --ui-body: 16px;
+  --ui-action: 15px;
+  --ui-note: 14px;
+  --ui-group: 13px;
+  --ui-tag: 12px;
+  --ui-plate: 40px;
+  --ui-plate-limit: 48px;
+}
+.nfm-heading { font-size:var(--ui-heading); line-height:1.35; }
+.nfm-title { font-size:var(--ui-title); line-height:1.42; }
+.nfm-body { font-size:var(--ui-body); line-height:1.5; }
+.nfm-action { font-size:var(--ui-action); line-height:1.35; }
+.nfm-note { font-size:var(--ui-note); line-height:1.42; }
+.nfm-group { font-size:var(--ui-group); line-height:1.4; }
+.nfm-tag { font-size:var(--ui-tag); line-height:1.4; }
+
+/* The panel can be narrower than the viewport on a split screen. */
+@media (max-width:389px) { :root { --ui-plate-limit:44px; } }
+@media (max-width:359px) { :root { --ui-plate-limit:40px; } }
+.nfm-size-panel { container:ui-panel / inline-size; }
+@container ui-panel (max-width:389px) { .nfm-size-panel > * { --ui-plate-limit:44px; } }
+@container ui-panel (max-width:359px) { .nfm-size-panel > * { --ui-plate-limit:40px; } }
+.nfm-plate-slot,.nfm-brand-plate,.nfm-kind-badge {
+  --box:min(var(--ui-plate),var(--ui-plate-limit));
+  width:var(--box);
+}
+.nfm-brand-plate,.nfm-kind-badge { height:var(--box); border-radius:27.5%; }
+.nfm-kind-badge[data-compact] {
+  --box:calc(min(var(--ui-plate),var(--ui-plate-limit)) - 4px);
+  border-radius:25%;
+}
+.nfm-kind-badge svg { width:calc(var(--box) / 2); height:calc(var(--box) / 2); }
+.nfm-pair > :is(.nfm-kind-badge,.nfm-brand-plate) {
+  align-self:flex-start;
+  margin-block-start:max(0px, calc(((var(--ui-title) + var(--ui-note)) * 1.42 + 2px - var(--box)) / 2));
+}
+.nfm-pair .nfm-title + .nfm-note { margin-block-start:2px; }
+.nfm-job-head,.nfm-job-title,.nfm-job-actions { display:flex; align-items:center; min-width:0; gap:8px; }
+.nfm-job-head { flex-wrap:wrap; }
+.nfm-job-title { flex:1 1 min(100%,10em); }
+.nfm-job-actions { max-width:100%; margin-inline-start:auto; flex-wrap:wrap; justify-content:flex-end; gap:4px; }
+.nfm-job-actions > button { flex:none; }
+.nfm-job-actions .nfm-status-pill { overflow-wrap:anywhere; }
