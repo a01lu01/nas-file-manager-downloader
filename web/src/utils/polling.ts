@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { latestRequest } from './requests';
 
 /**
  * Foreground-only polling hook.
@@ -51,4 +52,23 @@ export function useForegroundPolling(
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [intervalMs, enabled]);
+}
+
+/** Delayed refreshes after a mutation must use the current filters, even after navigation. */
+export function useLatestRequest<Args extends unknown[]>(
+  load: (signal: AbortSignal, ...args: Args) => Promise<void>
+) {
+  const [requests] = useState(latestRequest);
+  const handler = useRef<typeof load | null>(null);
+  useLayoutEffect(() => {
+    handler.current = load;
+  });
+  useLayoutEffect(() => () => {
+    handler.current = null;
+    requests.cancel();
+  }, [requests]);
+
+  return useCallback(async (...args: Args) => {
+    if (handler.current) await handler.current(requests.begin(), ...args);
+  }, [requests]);
 }

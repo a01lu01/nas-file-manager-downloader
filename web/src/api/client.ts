@@ -36,7 +36,8 @@ export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): voi
   onUnauthorized = handler;
 }
 
-interface RequestOptions {
+interface RequestOptions<T> {
+  accept: (data: T) => boolean;
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
   body?: unknown;
   rawBody?: BodyInit;
@@ -45,7 +46,7 @@ interface RequestOptions {
   suppressUnauthorized?: boolean;
 }
 
-async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+async function request<T>(path: string, opts: RequestOptions<T>): Promise<T> {
   const method = opts.method ?? 'GET';
   const headers: Record<string, string> = {};
   if (method !== 'GET') {
@@ -62,44 +63,95 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     body = JSON.stringify(opts.body);
   }
 
-  let res: Response;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const timeout = setTimeout(cancel, 30000);
+  opts.signal?.addEventListener('abort', cancel, { once: true });
   try {
-    res = await fetch(`/api${path}`, {
-      method,
-      headers,
-      body,
+    opts.signal?.throwIfAborted();
+    const res = await fetch(`/api${path}`, {
+      method, headers, body,
       credentials: 'same-origin',
-      signal: opts.signal,
+      redirect: 'error',
+      signal: controller.signal,
     });
+    const json = res.headers.get('content-type')?.split(';')[0].trim() === 'application/json';
+    const data = json ? await res.json().catch(() => null) : null;
+    opts.signal?.throwIfAborted();
+    if (controller.signal.aborted) throw new ApiError(0, 'network_error');
+    if (!res.ok) {
+      const code = typeof data?.error === 'string' ? data.error : `http_${res.status}`;
+      if (res.status === 401 && code === 'unauthorized' && !opts.suppressUnauthorized) {
+        onUnauthorized?.();
+      }
+      throw new ApiError(res.status, code);
+    }
+    if (!data || typeof data !== 'object' || !opts.accept(data)) {
+      throw new ApiError(res.status, 'invalid_response');
+    }
+    return data as T;
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw err;
-    }
+    opts.signal?.throwIfAborted();
+    if (err instanceof ApiError) throw err;
     throw new ApiError(0, 'network_error');
+  } finally {
+    clearTimeout(timeout);
+    opts.signal?.removeEventListener('abort', cancel);
   }
+}
 
-  let data: unknown = null;
-  const ct = res.headers.get('content-type') || '';
-  if (ct.includes('application/json')) {
-    try {
-      data = await res.json();
-    } catch {
-      data = null;
+function validSettings(data: SettingsData) {
+  return typeof data.channels?.gallery?.enabled === 'boolean' &&
+    typeof data.default_target_subdir === 'string' &&
+    ['folder', 'zip', 'cbz'].includes(data.output_format) &&
+    [data.download_limit_bps, data.channels.gallery.download_limit_bps, data.min_free_bytes,
+      data.max_auto_retries, data.cooldown_network_minutes, data.request_interval_ms,
+      data.item_interval_ms].every((n) => Number.isSafeInteger(n) && n >= 0);
+}
+
+function validSystem(data: SystemStatus) {
+  return typeof data.channels?.gallery?.enabled === 'boolean' &&
+    typeof data.paused === 'boolean' && typeof data.version === 'string' &&
+    !!data.cooldowns && Number.isFinite(data.bytes_per_second);
+}
+
+function validStatus(status: unknown): status is TaskStatus {
+  return typeof status === 'string' && [
+    'pending', 'running', 'cooling_down', 'paused', 'completed', 'failed', 'cancelled',
+  ].includes(status);
+}
+
+function validSubmission(data: SubmitResponse, length: number, preview: boolean) {
+  if (!Array.isArray(data.results) || data.results.length !== length) return false;
+  return data.results.every((row, i) => {
+    if (row?.row !== i + 1) return false;
+    if (row.error !== undefined) return typeof row.error === 'string' && !!row.error && !row.task_id;
+    if (!validStatus(row.status)) return false;
+    if (!preview) {
+      return typeof row.task_id === 'string' && !!row.task_id &&
+        typeof row.batch_id === 'string' && !!row.batch_id;
     }
-  }
+    const knownSource = row.site === 'x'
+      ? row.kind === 'post' || row.kind === 'account'
+      : row.site === 'artstation' && (row.kind === 'project' || row.kind === 'album');
+    return knownSource && (row.status === 'pending' || row.status === 'paused') &&
+      (row.auth === 'cookie' || row.auth === 'public') && typeof row.target === 'string' &&
+      (row.output === 'folder' || row.output === 'zip' || row.output === 'cbz') &&
+      Array.isArray(row.media) && row.media.length > 0 &&
+      row.media.every((kind) => ['photo', 'animated_gif', 'video'].includes(kind));
+  });
+}
 
-  if (!res.ok) {
-    const code =
-      data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
-        ? data.error
-        : `http_${res.status}`;
-    if (res.status === 401 && !opts.suppressUnauthorized && onUnauthorized) {
-      onUnauthorized();
-    }
-    throw new ApiError(res.status, code);
-  }
+function validBatch(data: BatchActionResponse, ids: string[]) {
+  return Array.isArray(data.results) && data.results.length === ids.length &&
+    data.results.every((r, i) => r?.id === ids[i] && (
+      r.error === undefined ? validStatus(r.status) : typeof r.error === 'string' && !!r.error
+    ));
+}
 
-  return data as T;
+export interface WaitingSnapshot {
+  ids: string[];
+  token: string;
 }
 
 export interface TaskQueryParams {
@@ -116,38 +168,58 @@ export interface TaskQueryParams {
 
 export const api = {
   authStatus(signal?: AbortSignal) {
-    return request<AuthStatus>('/auth/status', { signal, suppressUnauthorized: true });
+    return request<AuthStatus>('/auth/status', {
+      signal, suppressUnauthorized: true,
+      accept: (data) => typeof data.authenticated === 'boolean' && typeof data.version === 'string',
+    });
   },
 
   login(password: string) {
     return request<{ authenticated: boolean }>('/auth/login', {
       method: 'POST',
       body: { password },
+      accept: (data) => data.authenticated === true,
       suppressUnauthorized: true,
     });
   },
 
-  logout() {
-    return request<{ authenticated: boolean }>('/auth/logout', { method: 'POST' });
+  async logout() {
+    try {
+      await request<{ authenticated: boolean }>('/auth/logout', {
+        method: 'POST', suppressUnauthorized: true,
+        accept: (data) => data.authenticated === false,
+      });
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401 && err.code === 'unauthorized')) throw err;
+    }
   },
 
   systemStatus(signal?: AbortSignal) {
-    return request<SystemStatus>('/system/status', { signal });
+    return request<SystemStatus>('/system/status', { signal, accept: validSystem });
   },
 
   systemPause(scope: 'global' | 'gallery', paused: boolean) {
     return request<SystemStatus>('/system/pause', {
       method: 'POST',
       body: { scope, paused },
+      accept: validSystem,
     });
   },
 
   getSettings(signal?: AbortSignal) {
-    return request<SettingsData>('/settings', { signal });
+    return request<SettingsData>('/settings', { signal, accept: validSettings });
   },
 
-  putSettings(settings: SettingsData) {
-    return request<SettingsData>('/settings', {
+  galleryImpact() {
+    return request<{ count: number }>('/settings/gallery-impact', {
+      accept: (data) => Number.isSafeInteger(data.count) && data.count >= 0,
+    });
+  },
+
+  putSettings(settings: SettingsData, confirmCount?: number) {
+    const query = confirmCount === undefined ? '' : '?confirm_count=' + confirmCount;
+    return request<SettingsData>('/settings' + query, {
+      accept: validSettings,
       method: 'PUT',
       body: settings,
     });
@@ -155,6 +227,7 @@ export const api = {
 
   resolve(items: TaskEntryInput[]) {
     return request<SubmitResponse>('/resolve', {
+      accept: (data) => validSubmission(data, items.length, true),
       method: 'POST',
       body: { items },
     });
@@ -162,6 +235,7 @@ export const api = {
 
   submitTasks(items: TaskEntryInput[]) {
     return request<SubmitResponse>('/tasks', {
+      accept: (data) => validSubmission(data, items.length, false),
       method: 'POST',
       body: { items },
     });
@@ -182,12 +256,18 @@ export const api = {
     if (params.offset !== undefined) search.set('offset', String(params.offset));
     if (params.limit !== undefined) search.set('limit', String(params.limit));
     const qs = search.toString();
-    return request<TaskListResponse>(`/tasks${qs ? `?${qs}` : ''}`, { signal });
+    return request<TaskListResponse>(`/tasks${qs ? `?${qs}` : ''}`, {
+      signal,
+      accept: (data) => Number.isInteger(data.total) && !!data.status_counts && Array.isArray(data.items)
+        && data.items.every((task) => !!task?.id && !!task.counts && Array.isArray(task.paths)),
+    });
   },
 
   getTask(id: string, offset = 0, limit = 100, signal?: AbortSignal) {
     return request<TaskDetail>(`/tasks/${encodeURIComponent(id)}?offset=${offset}&limit=${limit}`, {
       signal,
+      accept: (data) => data.id === id && Array.isArray(data.items) && !!data.counts &&
+        Array.isArray(data.paths) && Array.isArray(data.media),
     });
   },
 
@@ -197,14 +277,14 @@ export const api = {
     if (opts.offset !== undefined) search.set('offset', String(opts.offset));
     const qs = search.toString();
     return request<TaskEventLog[]>(`/tasks/${encodeURIComponent(id)}/logs${qs ? `?${qs}` : ''}`, {
-      signal,
+      signal, accept: Array.isArray,
     });
   },
 
   taskAction(id: string, action: TaskAction) {
     return request<{ id: string; status: TaskStatus }>(
       `/tasks/${encodeURIComponent(id)}/${action}`,
-      { method: 'POST' }
+      { method: 'POST', accept: (data) => data.id === id && validStatus(data.status) }
     );
   },
 
@@ -212,28 +292,50 @@ export const api = {
     return request<BatchActionResponse>('/tasks/batch', {
       method: 'POST',
       body: { action, ids, confirm_count: ids.length },
+      accept: (data) => validBatch(data, ids),
     });
   },
 
   deleteTask(id: string) {
     return request<{ deleted: boolean }>(`/tasks/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
+      method: 'DELETE', accept: (data) => data.deleted === true,
     });
   },
 
   listAccounts(signal?: AbortSignal) {
-    return request<AccountSource[]>('/gallery/accounts', { signal });
+    return request<AccountSource[]>('/gallery/accounts', {
+      signal, accept: (data) => Array.isArray(data) && data.every((a) =>
+        Number.isInteger(a?.id) && Array.isArray(a.media) && !!a.latest_counts),
+    });
   },
 
   resetAccount(id: number) {
     return request<{ reset: boolean }>(`/gallery/accounts/${id}/reset`, {
       method: 'POST',
       body: { confirm: true },
+      accept: (data) => data.reset === true,
     });
   },
 
   listCookies(signal?: AbortSignal) {
-    return request<SiteCredentialSummary[]>('/cookies', { signal });
+    return request<SiteCredentialSummary[]>('/cookies', {
+      signal, accept: (data) => Array.isArray(data) && data.every((item) =>
+        !!item?.site && Number.isInteger(item.waiting_auth) && Number.isInteger(item.affected)),
+    });
+  },
+
+  waiting(site: SiteKey) {
+    return request<WaitingSnapshot>(`/cookies/${site}/waiting`, {
+      accept: (data) => !!data.token && Array.isArray(data.ids) &&
+        data.ids.every((id) => typeof id === 'string') && new Set(data.ids).size === data.ids.length,
+    });
+  },
+
+  resumeWaiting(site: SiteKey, ids: string[], token: string) {
+    return request<BatchActionResponse & { token: string }>(`/cookies/${site}/resume`, {
+      method: 'POST', body: { ids, token },
+      accept: (data) => !!data.token && validBatch(data, ids),
+    });
   },
 
   importCookie(site: SiteKey, file: File, confirmCount?: number) {
@@ -247,18 +349,51 @@ export const api = {
       method: 'POST',
       rawBody: form,
       contentType: null,
+      accept: (data) => data.site === site && data.imported === true,
     });
   },
 
   checkCookie(site: SiteKey) {
     return request<CookieCheckResult>(`/cookies/${site}/check`, {
+      accept: (data) => typeof data.invalid === 'boolean' && Number.isInteger(data.valid_entries),
       method: 'POST',
     });
   },
 
   deleteCookie(site: SiteKey, confirmCount: number) {
     return request<CookieImportResult>(`/cookies/${site}?confirm_count=${confirmCount}`, {
-      method: 'DELETE',
+      method: 'DELETE', accept: (data) => data.site === site && data.imported === false,
     });
   },
 };
+
+export async function saveSettings(
+  payload: SettingsData,
+  previouslyEnabled: boolean,
+  confirmed?: number
+) {
+  let count = confirmed;
+  if (previouslyEnabled && !payload.channels.gallery.enabled && count === undefined) {
+    const impact = await api.galleryImpact();
+    if (impact.count > 0) return { confirmation: impact.count } as const;
+    count = 0;
+  }
+  const saved = await api.putSettings(payload, count);
+  return { saved } as const;
+}
+
+export async function restoreWaiting(site: SiteKey, snapshot: WaitingSnapshot) {
+  const results: BatchActionResponse['results'] = [];
+  let token = snapshot.token;
+  try {
+    for (let i = 0; i < snapshot.ids.length; i += 100) {
+      const batch = await api.resumeWaiting(site, snapshot.ids.slice(i, i + 100), token);
+      results.push(...batch.results);
+      token = batch.token;
+    }
+    return { results, error: null };
+  } catch (err) {
+    // Only report acknowledged batches. Refresh and confirm again for the remainder.
+    return { results, error: err instanceof ApiError ? err.code : 'network_error' };
+  }
+}

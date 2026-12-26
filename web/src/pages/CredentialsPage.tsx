@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   KeyRound,
@@ -8,13 +8,14 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { api, ApiError } from '../api/client';
+import { api, ApiError, restoreWaiting, type WaitingSnapshot } from '../api/client';
+import { useLatestRequest } from '../utils/polling';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { ErrorMessage, NoticeBanner } from '../components/Controls';
 import { Modal } from '../components/Modal';
 import { useI18n } from '../i18n';
 import type { SiteCredentialSummary, SiteKey } from '../types';
-import { formatBytes, formatTimestamp, isAuthPauseReason } from '../utils/format';
+import { formatBytes, formatTimestamp } from '../utils/format';
 
 const SUPPORTED_SITES: SiteKey[] = ['artstation', 'x'];
 const MAX_COOKIE_BYTES = 512 * 1024;
@@ -40,19 +41,20 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
 
   // Remove / Restore confirmation state
   const [removeTarget, setRemoveTarget] = useState<SiteCredentialSummary | null>(null);
-  const [restoreTarget, setRestoreTarget] = useState<SiteCredentialSummary | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<(WaitingSnapshot & { site: SiteKey }) | null>(null);
 
-  const fetchCookies = useCallback(async () => {
+  const fetchCookies = useLatestRequest(async (signal) => {
     setLoading(true);
     try {
-      const list = await api.listCookies();
-      setItems(list);
+      const list = await api.listCookies(signal);
+      if (!signal.aborted) setItems(list);
     } catch (err) {
+      if (signal.aborted) return;
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  }, [tCode]);
+  });
 
   useEffect(() => {
     void fetchCookies();
@@ -147,10 +149,31 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
     try {
       await api.deleteCookie(removeTarget.site, removeTarget.affected);
       setNotice(t('cred.removeSuccess', { site: t(`site.${removeTarget.site}`) }));
-      setRemoveTarget(null);
-      await fetchCookies();
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+    } finally {
+      setRemoveTarget(null);
+      await fetchCookies();
+      setBusy(false);
+    }
+  };
+
+  const prepareRestore = async (info: SiteCredentialSummary) => {
+    if (busy || loading) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const snapshot = await api.waiting(info.site);
+      if (snapshot.ids.length !== info.waiting_auth) {
+        setError(tCode('confirm_affected_tasks'));
+        await fetchCookies();
+      } else {
+        setRestoreTarget({ ...snapshot, site: info.site });
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+      await fetchCookies();
     } finally {
       setBusy(false);
     }
@@ -159,33 +182,16 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
   const handleRestoreWaiting = async () => {
     if (!restoreTarget || busy) return;
     setBusy(true);
-    setError(null);
-    try {
-      const list = await api.listTasks({
-        site: restoreTarget.site,
-        status: 'paused',
-        limit: 100,
-        offset: 0,
-      });
-      const ids = list.items
-        .filter((task) => isAuthPauseReason(task.reason))
-        .map((task) => task.id);
-      if (ids.length === 0) {
-        setRestoreTarget(null);
-        await fetchCookies();
-        return;
-      }
-      const res = await api.batchAction('resume', ids);
-      const ok = res.results.filter((r) => !r.error).length;
-      const fail = res.results.length - ok;
-      setNotice(t('cred.restoreSuccess', { ok, fail }));
-      setRestoreTarget(null);
-      await fetchCookies();
-    } catch (err) {
-      setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
-    } finally {
-      setBusy(false);
-    }
+    const { results, error: interrupted } = await restoreWaiting(restoreTarget.site, restoreTarget);
+    const failures = results.filter((r) => r.error);
+    const ok = results.length - failures.length;
+    if (results.length) setNotice(t('cred.restoreSuccess', { ok, fail: failures.length }));
+    const details = failures.map((r) => r.id.slice(0, 12) + ' · ' + tCode(r.error));
+    if (interrupted) details.unshift(tCode(interrupted));
+    setError(details.join(' / ') || null);
+    setRestoreTarget(null);
+    await fetchCookies();
+    setBusy(false);
   };
 
   const uploadExisting = uploadSite ? bySite.get(uploadSite) : undefined;
@@ -198,7 +204,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
           type="button"
           className="button"
           onClick={() => void fetchCookies()}
-          disabled={loading}
+          disabled={loading || busy}
         >
           <RefreshCw size={14} className={loading ? 'spin' : undefined} aria-hidden="true" />
           {t('common.refresh')}
@@ -317,8 +323,8 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
                       <button
                         type="button"
                         className="primary"
-                        disabled={busy || !galleryEnabled}
-                        onClick={() => setRestoreTarget(info)}
+                        disabled={busy || loading || !galleryEnabled}
+                        onClick={() => void prepareRestore(info)}
                       >
                         <Play size={14} aria-hidden="true" />
                         {t('cred.restoreBtn', { count: info.waiting_auth })}
@@ -447,7 +453,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
         }
         description={
           restoreTarget
-            ? t('cred.restoreConfirmDesc', { count: restoreTarget.waiting_auth })
+            ? t('cred.restoreConfirmDesc', { count: restoreTarget.ids.length })
             : ''
         }
         busy={busy}

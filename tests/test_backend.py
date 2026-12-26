@@ -245,7 +245,10 @@ class Backend(unittest.TestCase):
         self.assertEqual(self.info(two)["reason"], "user")
         with self.assertRaisesRegex(Fault, "stopped"):
             job.phase("downloading")
-        self.configure(channels={})
+        self.config.update(channels={})
+        self.assertEqual(
+            self.api.put("/api/settings?confirm_count=1", json=self.config).status_code, 200
+        )
         queue.recover(self.store)
         self.assertEqual(self.info(one)["reason"], "channel_disabled")
         self.assertEqual(self.act(one, "resume").status_code, 409)
@@ -260,6 +263,110 @@ class Backend(unittest.TestCase):
         self.configure(channels={"gallery": {"enabled": True}})
         self.assertIsNone(queue.claim(self.store))
         self.assertEqual(self.act(one, "resume").status_code, 200)
+
+    def test_disable_rechecks_system_pause_and_active_count_in_transaction(self):
+        one, two = self.add(), self.add("b")
+        self.api.post("/api/system/pause", json={"scope": "global", "paused": True})
+        self.act(two, "pause")
+        self.assertEqual(self.info(one)["reason"], "system")
+        self.assertEqual(self.info(two)["reason"], "user")
+        preview = self.api.get("/api/settings/gallery-impact").json()
+        self.assertEqual(preview, {"count": 1})
+        self.assertEqual(self.api.put("/api/settings", json={}).status_code, 409)
+        three = self.add("c")
+        self.assertEqual(self.api.put("/api/settings?confirm_count=1", json={}).status_code, 409)
+        self.assertTrue(self.api.get("/api/settings").json()["channels"]["gallery"]["enabled"])
+        self.assertEqual(self.info(three)["reason"], "system")
+        self.assertTrue(self.api.put("/api/settings?confirm_count=2", json={}).is_success)
+        self.assertEqual(self.info(one)["reason"], "channel_disabled")
+        self.assertEqual(self.info(two)["reason"], "user")
+        self.assertEqual(self.info(three)["reason"], "channel_disabled")
+
+    def test_restore_all_waiting_in_chunks_preserves_manual_pauses(self):
+        def batch(prefix, auth, count):
+            items = [
+                {"request_key": prefix + str(i), "url": PROJECT + prefix + str(i), "auth": auth}
+                for i in range(count)
+            ]
+            rows = self.api.post("/api/tasks", json={"items": items}).json()["results"]
+            return [r["task_id"] for r in rows]
+
+        waiting = batch("a", "cookie", 100) + batch("b", "cookie", 1)
+        manual = batch("c", "public", 100)
+        self.api.post(
+            "/api/tasks/batch", json={"action": "pause", "ids": manual, "confirm_count": 100}
+        ).raise_for_status()
+        self.add("x", PROFILE)
+        raw = b".artstation.com\tTRUE\t/\tTRUE\t0\tsession\tdemo"
+        self.api.post("/api/cookies/import?site=artstation", content=raw).raise_for_status()
+        base = "/api/cookies/artstation"
+        snapshot = self.api.get(base + "/waiting").json()
+        self.assertEqual(snapshot["ids"], sorted(waiting))
+        self.assertEqual(self.api.post(base + "/resume", json=snapshot).status_code, 422)
+        for ids in ([manual[0]], [waiting[0], waiting[0]]):
+            body = {"token": snapshot["token"], "ids": ids}
+            self.assertEqual(self.api.post(base + "/resume", json=body).status_code, 409)
+        first = {"token": snapshot["token"], "ids": waiting[:100]}
+        reply = self.api.post(base + "/resume", json=first).json()
+        self.assertEqual([r["status"] for r in reply["results"]], ["pending"] * 100)
+        self.assertEqual(self.api.post(base + "/resume", json=first).status_code, 409)
+        rest = {"ids": waiting[100:], "token": reply["token"]}
+        self.api.post(base + "/resume", json=rest).raise_for_status()
+        self.assertEqual(self.api.get(base + "/waiting").json()["ids"], [])
+        self.assertEqual(self.api.get("/api/tasks?status=paused").json()["total"], 101)
+        self.assertEqual(self.api.get("/api/tasks?status=pending&offset=100").json()["total"], 101)
+
+    def test_restore_rejects_stale_credentials_and_same_count_task_swaps(self):
+        a = self.add(url=PROFILE)
+        self.cookie()
+        url = "/api/cookies/x/"
+        old = self.api.get(url + "waiting").json()
+        self.api.post("/api/cookies/import?site=x&confirm_count=1", content=JAR).raise_for_status()
+        self.assertEqual(self.api.post(url + "resume", json=old).status_code, 409)
+        current = self.api.get(url + "waiting").json()
+        self.act(a, "resume")
+        self.act(a, "pause")
+        with self.store.connection(True) as db:
+            db.execute("UPDATE site_credentials SET invalid=1 WHERE site='x'")
+        b = self.add("b", PROFILE)
+        with self.store.connection(True) as db:
+            db.execute("UPDATE site_credentials SET invalid=0 WHERE site='x'")
+        self.assertEqual(self.api.post(url + "resume", json=current).status_code, 409)
+        self.assertEqual(self.info(a)["reason"], "user")
+        self.assertEqual(self.info(b)["reason"], "credential_required")
+
+    def test_account_range_uses_original_scope_media_and_root(self):
+        self.cookie()
+        self.add(url=PROFILE, media=["photo"])
+        self.run_job(Source(asset(1)))
+        account = self.accounts()[0]
+        preview = {"url": PROFILE, "media": ["photo"]}
+        row = self.api.post("/api/resolve", json=preview).json()["results"][0]
+        self.assertEqual(row["last_success_until"], account["last_success_until"])
+        self.configure(default_target_subdir="Changed")
+        row = self.api.post("/api/resolve", json=preview).json()["results"][0]
+        self.assertNotIn("last_success_until", row)
+        entry = {
+            "account_id": account["id"],
+            "mode": "range",
+            "start": "2024-01-01",
+            "end": "2024-01-02",
+        }
+        tid = self.add("range", None, **entry)
+        self.assertEqual(self.info(tid)["target"], "")
+        self.assertEqual(self.info(tid)["media"], ["photo"])
+        second = {**entry, "request_key": "range2"}
+        self.assertEqual(
+            self.api.post("/api/tasks", json=second).json()["results"][0]["error"], "account_busy"
+        )
+        self.act(tid, "cancel")
+        self.api.post(
+            "/api/cookies/import?site=x&confirm_count=0", content=JAR.replace(b"u%3D8", b"u%3D9")
+        ).raise_for_status()
+        self.assertEqual(
+            self.api.post("/api/tasks", json=second).json()["results"][0]["error"],
+            "different_identity",
+        )
 
     def test_cookies_permissions_rotation_and_redaction(self):
         tid = self.add(url=PROFILE)

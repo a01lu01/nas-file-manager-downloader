@@ -204,6 +204,11 @@
   gap: 5px;
 }
 
+.dl-progress-cell progress {
+  width: 100%;
+  accent-color: var(--brand);
+}
+
 .dl-progress-text {
   font-size: 12.5px;
   color: #363e52;
@@ -253,6 +258,20 @@
   overflow: hidden;
 }
 
+.modal-dialog .modal-actions {
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.modal-dialog .modal-actions button,
+.tasks-toolbar-actions button,
+.dl-row-actions button,
+.cred-actions button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .modal-wide {
   width: 860px;
 }
@@ -265,6 +284,13 @@
 }
 
 /* Add gallery modal */
+.add-review {
+  border: 0;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+}
+
 .add-steps {
   display: flex;
   flex-wrap: wrap;
@@ -326,7 +352,7 @@
 .add-inline-field {
   display: grid;
   gap: 5px;
-  min-width: 140px;
+  min-width: min(100%, 140px);
   flex: 1 1 160px;
 }
 
@@ -371,6 +397,7 @@
 }
 
 .add-row-card {
+  min-width: 0;
   border: 1px solid #e3e6f0;
   border-radius: 10px;
   padding: 12px 14px;
@@ -414,13 +441,14 @@
 
 .add-row-controls {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
   gap: 10px;
 }
 
 /* Detail tabs & logs */
 .detail-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   border-bottom: 1px solid #e4e7f0;
   margin-bottom: 14px;
@@ -492,7 +520,7 @@
 
 .cred-meta-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
   gap: 12px 16px;
 }
 
@@ -565,7 +593,7 @@
 
 .settings-fields-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
   gap: 14px 18px;
 }
 
@@ -765,5 +793,37 @@
   }
   .modal-dialog {
     padding: 18px;
+    overflow-wrap: anywhere;
+  }
+  .modal-dialog .modal-actions {
+    gap: 8px;
+    margin-top: 14px;
+  }
+  .modal-dialog .modal-actions button {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .tasks-table td[data-label] {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    overflow-wrap: anywhere;
+  }
+  .dl-progress-cell,
+  .dl-row-actions,
+  .settings-card,
+  .cred-card {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* On short screens the heading and wrapped actions can fill the whole dialog. */
+@media (max-height: 520px) {
+  .modal-dialog {
+    overflow-y: auto;
+  }
+  .modal-body {
+    flex: none;
+    overflow: visible;
   }
 }

@@ -171,6 +171,7 @@ export interface SubmitRowResult {
   task_id?: string;
   batch_id?: string;
   replayed?: boolean;
+  last_success_until?: number | null;
   error?: string;
 }
 

@@ -2,25 +2,17 @@ import { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, KeyRound, RefreshCw } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { useI18n } from '../i18n';
-import type {
-  AccountSource,
-  AuthMode,
-  MediaKind,
-  OutputFormat,
-  SiteKey,
-  SubmitRowResult,
-  TaskEntryInput,
-  TaskMode,
-} from '../types';
-import { formatTimestamp, generateRequestKey } from '../utils/format';
+import type { MediaKind, OutputFormat, SiteKey } from '../types';
+import { formatTimestamp } from '../utils/format';
+import {
+  approvalChanged, editDraft, entryFor, matchDrafts, mergeReceipt, parseLinks, preflight,
+  ready, type DraftRow,
+} from '../utils/gallery';
 import { ErrorMessage, SiteBadge } from './Controls';
 import { Modal } from './Modal';
 
 interface AddGalleryModalProps {
   open: boolean;
-  defaultOutputFormat: OutputFormat;
-  defaultTargetSubdir: string;
-  accounts: AccountSource[];
   onClose: () => void;
   onSubmitted: (batchId: string | null) => void;
   onGoCredentials: () => void;
@@ -28,22 +20,6 @@ interface AddGalleryModalProps {
 }
 
 type Step = 'paste' | 'review' | 'receipt';
-
-interface DraftRow {
-  row: number;
-  rawUrl: string;
-  requestKey: string;
-  resolved: SubmitRowResult;
-  auth: AuthMode;
-  mode: Exclude<TaskMode, 'incremental'>;
-  start: string;
-  end: string;
-  timezone: string;
-  media: MediaKind[];
-  targetSubdir: string;
-  outputFormat: OutputFormat;
-  selectedAccount: boolean;
-}
 
 const COMMON_TIMEZONES = [
   'Asia/Shanghai',
@@ -57,37 +33,8 @@ const COMMON_TIMEZONES = [
 
 const ALL_MEDIA: MediaKind[] = ['photo', 'animated_gif', 'video'];
 
-function toEntryPayload(row: DraftRow, includeRequestKey: boolean): TaskEntryInput {
-  const payload: TaskEntryInput = {
-    url: row.rawUrl,
-  };
-  if (includeRequestKey) {
-    payload.request_key = row.requestKey;
-  }
-  const isAccount = row.resolved.kind === 'account';
-  payload.auth = isAccount ? 'cookie' : row.auth;
-  if (row.targetSubdir.trim() !== '') {
-    payload.target_subdir = row.targetSubdir.trim();
-  }
-  if (!isAccount) {
-    payload.output_format = row.outputFormat;
-  } else {
-    payload.mode = row.mode;
-    payload.timezone = row.timezone || 'Asia/Shanghai';
-    payload.media = row.media.length > 0 ? row.media : ['photo', 'animated_gif', 'video'];
-    if (row.mode === 'range') {
-      payload.start = row.start.trim() || undefined;
-      payload.end = row.end.trim() || undefined;
-    }
-  }
-  return payload;
-}
-
 export function AddGalleryModal({
   open,
-  defaultOutputFormat,
-  defaultTargetSubdir,
-  accounts,
   onClose,
   onSubmitted,
   onGoCredentials,
@@ -98,15 +45,15 @@ export function AddGalleryModal({
   const [rawText, setRawText] = useState('');
   const [drafts, setDrafts] = useState<DraftRow[]>([]);
   const [receiptBatchId, setReceiptBatchId] = useState<string | null>(null);
-  const [receiptRows, setReceiptRows] = useState<Array<{ rawUrl: string; result: SubmitRowResult }>>(
-    []
-  );
+  const [receiptRows, setReceiptRows] = useState<ReturnType<typeof mergeReceipt>>([]);
+  // A lost receipt retries the same payload and keys, without another preflight.
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Bulk controls
-  const [bulkTarget, setBulkTarget] = useState(defaultTargetSubdir);
-  const [bulkFormat, setBulkFormat] = useState<OutputFormat>(defaultOutputFormat);
+  const [bulkTarget, setBulkTarget] = useState('');
+  const [bulkFormat, setBulkFormat] = useState<OutputFormat>('folder');
   const [bulkAccountMode, setBulkAccountMode] = useState<'all' | 'range'>('all');
   const [bulkAccountStart, setBulkAccountStart] = useState('');
   const [bulkAccountEnd, setBulkAccountEnd] = useState('');
@@ -117,32 +64,21 @@ export function AddGalleryModal({
     'video',
   ]);
 
-  const lines = useMemo(
-    () =>
-      rawText
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean),
-    [rawText]
-  );
-
-  const accountByHandle = useMemo(() => {
-    const map = new Map<string, AccountSource>();
-    for (const acc of accounts) {
-      map.set(acc.handle.toLowerCase(), acc);
-    }
-    return map;
-  }, [accounts]);
+  const lines = useMemo(() => parseLinks(rawText), [rawText]);
 
   const resetAll = () => {
     setStep('paste');
     setRawText('');
     setDrafts([]);
     setReceiptBatchId(null);
+    setUnconfirmed(false);
     setReceiptRows([]);
+    setBulkAccountMode('all');
+    setBulkAccountStart('');
+    setBulkAccountEnd('');
+    setBulkAccountTz('Asia/Shanghai');
+    setBulkAccountMedia(ALL_MEDIA);
     setError(null);
-    setBulkTarget(defaultTargetSubdir);
-    setBulkFormat(defaultOutputFormat);
   };
 
   const handleClose = () => {
@@ -163,26 +99,14 @@ export function AddGalleryModal({
     }
     setBusy(true);
     try {
-      const resp = await api.resolve(lines.map((url) => ({ url })));
-      const next: DraftRow[] = resp.results.map((res, idx) => {
-        const isAccount = res.kind === 'account';
-        return {
-          row: res.row,
-          rawUrl: lines[idx] ?? '',
-          requestKey: generateRequestKey('gallery'),
-          resolved: res,
-          auth: res.auth ?? (isAccount ? 'cookie' : 'public'),
-          mode: res.mode === 'range' ? 'range' : 'all',
-          start: '',
-          end: '',
-          timezone: 'Asia/Shanghai',
-          media: res.media ?? (res.site === 'x' ? ['photo', 'animated_gif', 'video'] : ['photo']),
-          targetSubdir: res.target ?? defaultTargetSubdir,
-          outputFormat: res.output ?? defaultOutputFormat,
-          selectedAccount: isAccount && !res.error,
-        };
-      });
-      setDrafts(next);
+      const settings = await api.getSettings();
+      const { default_target_subdir: defaultTargetSubdir, output_format: defaultOutputFormat } = settings;
+      const checked = await preflight(
+        matchDrafts(lines, drafts), api.resolve, defaultTargetSubdir, defaultOutputFormat
+      );
+      setDrafts(checked);
+      setBulkTarget(defaultTargetSubdir);
+      setBulkFormat(defaultOutputFormat);
       setStep('review');
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
@@ -195,13 +119,7 @@ export function AddGalleryModal({
     setBusy(true);
     setError(null);
     try {
-      const resp = await api.resolve(drafts.map((row) => toEntryPayload(row, false)));
-      setDrafts((prev) =>
-        prev.map((row, idx) => ({
-          ...row,
-          resolved: resp.results[idx] ?? row.resolved,
-        }))
-      );
+      setDrafts(await preflight(drafts, api.resolve));
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
@@ -209,8 +127,8 @@ export function AddGalleryModal({
     }
   };
 
-  const updateRow = (index: number, patch: Partial<DraftRow>) => {
-    setDrafts((prev) => prev.map((r, i) => (i === index ? { ...r, ...patch } : r)));
+  const updateRow = (index: number, patch: Parameters<typeof editDraft>[1]) => {
+    setDrafts((prev) => prev.map((r, i) => (i === index ? editDraft(r, patch) : r)));
   };
 
   const toggleRowMedia = (index: number, kind: MediaKind) => {
@@ -220,7 +138,7 @@ export function AddGalleryModal({
         const exists = r.media.includes(kind);
         const next = exists ? r.media.filter((m) => m !== kind) : [...r.media, kind];
         if (next.length === 0) return r;
-        return { ...r, media: next };
+        return editDraft(r, { media: next });
       })
     );
   };
@@ -228,10 +146,10 @@ export function AddGalleryModal({
   const setSiteAuth = (site: SiteKey, useCookie: boolean) => {
     setDrafts((prev) =>
       prev.map((r) => {
-        if (r.resolved.site !== site || r.resolved.kind === 'account' || r.resolved.error) {
+        if (r.site !== site || r.kind === 'account' || r.resolved.error) {
           return r;
         }
-        return { ...r, auth: useCookie ? 'cookie' : 'public' };
+        return editDraft(r, { auth: useCookie ? 'cookie' : 'public' }, true);
       })
     );
   };
@@ -239,12 +157,10 @@ export function AddGalleryModal({
   const applyBulkGeneral = () => {
     setDrafts((prev) =>
       prev.map((r) => {
-        if (r.resolved.error) return r;
-        return {
-          ...r,
+        return editDraft(r, {
           targetSubdir: bulkTarget,
-          outputFormat: r.resolved.kind === 'account' ? 'folder' : bulkFormat,
-        };
+          outputFormat: r.kind === 'account' ? 'folder' : bulkFormat,
+        }, true);
       })
     );
   };
@@ -252,15 +168,14 @@ export function AddGalleryModal({
   const applyBulkAccounts = () => {
     setDrafts((prev) =>
       prev.map((r) => {
-        if (r.resolved.kind !== 'account' || !r.selectedAccount) return r;
-        return {
-          ...r,
+        if (r.kind !== 'account' || !r.selectedAccount) return r;
+        return editDraft(r, {
           mode: bulkAccountMode,
           start: bulkAccountMode === 'range' ? bulkAccountStart : '',
           end: bulkAccountMode === 'range' ? bulkAccountEnd : '',
           timezone: bulkAccountTz,
-          media: bulkAccountMedia.length > 0 ? [...bulkAccountMedia] : ['photo'],
-        };
+          media: [...bulkAccountMedia],
+        }, true);
       })
     );
   };
@@ -268,50 +183,56 @@ export function AddGalleryModal({
   const reviewStats = useMemo(() => {
     let ready = 0;
     let waiting = 0;
+    let paused = 0;
     let invalid = 0;
     for (const r of drafts) {
       if (r.resolved.error) invalid += 1;
       else if (r.resolved.reason === 'credential_required') waiting += 1;
+      else if (r.resolved.status === 'paused') paused += 1;
       else ready += 1;
     }
-    return { total: drafts.length, ready, waiting, invalid };
+    return { total: drafts.length, ready, waiting, paused, invalid };
   }, [drafts]);
 
   const nonAccountSites = useMemo(() => {
     const sites = new Set<SiteKey>();
     for (const r of drafts) {
-      if (!r.resolved.error && r.resolved.site && r.resolved.kind !== 'account') {
-        sites.add(r.resolved.site);
+      if (!r.resolved.error && r.site && r.kind !== 'account') {
+        sites.add(r.site);
       }
     }
     return Array.from(sites);
   }, [drafts]);
 
   const selectedAccountCount = useMemo(
-    () => drafts.filter((r) => r.resolved.kind === 'account' && r.selectedAccount).length,
+    () => drafts.filter((r) => r.kind === 'account' && !r.resolved.error && r.selectedAccount).length,
     [drafts]
   );
 
   const hasAccountRows = useMemo(
-    () => drafts.some((r) => r.resolved.kind === 'account' && !r.resolved.error),
+    () => drafts.some((r) => r.kind === 'account' && !r.resolved.error),
     [drafts]
   );
 
-  const submittableCount = drafts.length;
+  const dirty = drafts.some((row) => row.dirty);
+  const submittableCount = drafts.filter(ready).length;
 
   const submitAll = async () => {
-    if (drafts.length === 0 || busy) return;
+    if (dirty || submittableCount === 0 || busy) return;
     setBusy(true);
     setError(null);
     try {
-      const resp = await api.submitTasks(drafts.map((row) => toEntryPayload(row, true)));
+      const checked = unconfirmed ? drafts : await preflight(drafts, api.resolve);
+      setDrafts(checked);
+      if (approvalChanged(drafts, checked)) {
+        setError(t('add.approvalChanged'));
+        return;
+      }
+      setUnconfirmed(true);
+      const resp = await api.submitTasks(checked.filter(ready).map(entryFor));
+      setUnconfirmed(false);
       setReceiptBatchId(resp.batch_id);
-      setReceiptRows(
-        resp.results.map((result, idx) => ({
-          rawUrl: drafts[idx]?.rawUrl ?? '',
-          result,
-        }))
-      );
+      setReceiptRows(mergeReceipt(checked, resp.results));
       setStep('receipt');
       onSubmitted(resp.batch_id);
     } catch (err) {
@@ -334,14 +255,11 @@ export function AddGalleryModal({
   }, [receiptRows]);
 
   const keepFailedOnly = () => {
-    const failedUrls = receiptRows
-      .filter((r) => Boolean(r.result.error))
-      .map((r) => r.rawUrl)
-      .filter(Boolean);
-    setRawText(failedUrls.join('\n'));
-    setDrafts([]);
+    const failed = receiptRows.filter((r) => r.result.error);
+    setRawText(failed.map((r) => r.rawUrl).join('\n'));
+    setDrafts(failed.map(({ draft, result }) => ({ ...draft, resolved: result })));
     setReceiptRows([]);
-    setStep('paste');
+    setStep('review');
   };
 
   return (
@@ -371,7 +289,7 @@ export function AddGalleryModal({
               type="button"
               className="button"
               onClick={() => setStep('paste')}
-              disabled={busy}
+              disabled={busy || unconfirmed}
             >
               {t('add.backToEdit')}
             </button>
@@ -379,7 +297,7 @@ export function AddGalleryModal({
               type="button"
               className="button"
               onClick={() => void runRecheck()}
-              disabled={busy}
+              disabled={busy || unconfirmed}
             >
               <RefreshCw size={14} className={busy ? 'spin' : undefined} aria-hidden="true" />
               {t('add.recheckBtn')}
@@ -388,9 +306,9 @@ export function AddGalleryModal({
               type="button"
               className="primary"
               onClick={() => void submitAll()}
-              disabled={busy || submittableCount === 0}
+              disabled={busy || dirty || submittableCount === 0}
             >
-              {busy ? t('add.submitting') : t('add.submitBtn', { count: submittableCount })}
+              {busy ? t('add.submitting') : unconfirmed ? t('common.retrySubmission') : t('add.submitBtn', { count: submittableCount })}
             </button>
           </>
         ) : (
@@ -440,6 +358,7 @@ export function AddGalleryModal({
           <textarea
             id="add-gallery-urls"
             className="add-textarea"
+            disabled={busy}
             value={rawText}
             onChange={(e) => {
               setRawText(e.target.value);
@@ -457,9 +376,9 @@ export function AddGalleryModal({
       ) : null}
 
       {step === 'review' ? (
-        <div>
+        <fieldset className="add-review" disabled={busy || unconfirmed}>
           <p className="muted" style={{ marginBottom: 12 }}>
-            {t('add.reviewSummary', reviewStats)}
+            {unconfirmed && !busy ? t('common.unknownReceipt') : dirty ? t('add.recheckNeeded') : t('add.reviewSummary', reviewStats)}
           </p>
 
           <div className="add-bulk-box">
@@ -468,7 +387,7 @@ export function AddGalleryModal({
                 <span className="muted">{t('add.bulkSiteAuth')}</span>
                 {nonAccountSites.map((site) => {
                   const rowsForSite = drafts.filter(
-                    (r) => !r.resolved.error && r.resolved.site === site && r.resolved.kind !== 'account'
+                    (r) => !r.resolved.error && r.site === site && r.kind !== 'account'
                   );
                   const allCookie = rowsForSite.every((r) => r.auth === 'cookie');
                   return (
@@ -599,12 +518,10 @@ export function AddGalleryModal({
 
           <div className="add-rows-list">
             {drafts.map((row, idx) => {
-              const isErr = Boolean(row.resolved.error);
-              const isWaiting = !isErr && row.resolved.reason === 'credential_required';
-              const isAccount = row.resolved.kind === 'account';
-              const matchedAcc = row.resolved.handle
-                ? accountByHandle.get(row.resolved.handle.toLowerCase())
-                : undefined;
+              const isErr = !row.dirty && Boolean(row.resolved.error);
+              const isWaiting = !row.dirty && !isErr && row.resolved.reason === 'credential_required';
+              const isAccount = row.kind === 'account';
+              const checkedAt = row.dirty ? null : row.resolved.last_success_until;
 
               return (
                 <div
@@ -617,19 +534,28 @@ export function AddGalleryModal({
                         <input
                           type="checkbox"
                           checked={row.selectedAccount}
-                          onChange={(e) => updateRow(idx, { selectedAccount: e.target.checked })}
+                          onChange={(e) => {
+                            const selectedAccount = e.target.checked;
+                            setDrafts((prev) => prev.map((item, i) =>
+                              i === idx ? { ...item, selectedAccount } : item
+                            ));
+                          }}
                           aria-label={t('add.rowNum', { row: row.row })}
                         />
                       ) : null}
                       <span className="tasks-mini-tag">{t('add.rowNum', { row: row.row })}</span>
-                      {row.resolved.site ? <SiteBadge site={row.resolved.site} /> : null}
-                      {row.resolved.kind ? (
-                        <span className="tasks-mini-tag">{t(`kind.${row.resolved.kind}`)}</span>
+                      {row.site ? <SiteBadge site={row.site} /> : null}
+                      {row.kind ? (
+                        <span className="tasks-mini-tag">{t(`kind.${row.kind}`)}</span>
                       ) : null}
-                      {isErr ? (
+                      {row.dirty ? (
+                        <span className="status">{t('add.unchecked')}</span>
+                      ) : isErr ? (
                         <span className="status status-failed">{t('add.rowError')}</span>
                       ) : isWaiting ? (
                         <span className="status status-cooling">{t('add.rowWaitingAuth')}</span>
+                      ) : row.resolved.status === 'paused' ? (
+                        <span className="status status-paused">{t('status.paused')}</span>
                       ) : (
                         <span className="status status-completed">{t('add.rowReady')}</span>
                       )}
@@ -653,13 +579,14 @@ export function AddGalleryModal({
 
                   {isErr ? (
                     <div className="tasks-row-error">{tCode(row.resolved.error)}</div>
-                  ) : (
+                  ) : null}
+                  {row.kind ? (
                     <>
-                      {isAccount ? (
+                      {isAccount && !row.dirty && !isErr ? (
                         <div className="muted">
-                          {matchedAcc?.last_success_until
+                          {checkedAt
                             ? t('add.rowLastChecked', {
-                                time: formatTimestamp(matchedAcc.last_success_until, lang),
+                                time: formatTimestamp(checkedAt, lang),
                               })
                             : t('add.rowNoHistory')}
                         </div>
@@ -773,12 +700,12 @@ export function AddGalleryModal({
                           : null}
                       </div>
                     </>
-                  )}
+                  ) : null}
                 </div>
               );
             })}
           </div>
-        </div>
+        </fieldset>
       ) : null}
 
       {step === 'receipt' ? (

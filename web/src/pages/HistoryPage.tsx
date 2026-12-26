@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   CalendarRange,
   Play,
@@ -22,17 +22,19 @@ import { useI18n } from '../i18n';
 import type {
   AccountSource,
   SiteKey,
+  TaskEntryInput,
   TaskStatus,
   TaskSummary,
 } from '../types';
 import {
   formatShortTime,
   formatTimestamp,
-  generateRequestKey,
-  summarizeCounts,
   taskDisplayTitle,
 } from '../utils/format';
-import { useForegroundPolling } from '../utils/polling';
+import { useForegroundPolling, useLatestRequest } from '../utils/polling';
+import { accountRange, accountUpdates } from '../utils/gallery';
+import { boundedPage } from '../utils/requests';
+import { TaskProgress } from '../components/TaskProgress';
 
 type HistoryTab = 'tasks' | 'accounts';
 
@@ -41,7 +43,6 @@ interface HistoryPageProps {
   galleryEnabled: boolean;
   onClearInitialBatch: () => void;
   onOpenDetail: (taskId: string) => void;
-  onAccountsLoaded?: (accounts: AccountSource[]) => void;
 }
 
 const ALL_STATUSES: TaskStatus[] = [
@@ -69,7 +70,6 @@ export function HistoryPage({
   galleryEnabled,
   onClearInitialBatch,
   onOpenDetail,
-  onAccountsLoaded,
 }: HistoryPageProps) {
   const { lang, t, tCode } = useI18n();
   const [tab, setTab] = useState<HistoryTab>('tasks');
@@ -97,7 +97,11 @@ export function HistoryPage({
 
   // Account actions
   const [selectedAccounts, setSelectedAccounts] = useState<Set<number>>(new Set());
-  const [updateConfirmIds, setUpdateConfirmIds] = useState<number[] | null>(null);
+  const [updates, setUpdates] = useState<TaskEntryInput[] | null>(null);
+  const [rangeRequest, setRangeRequest] = useState<TaskEntryInput | null>(null);
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
+  const [retryIds, setRetryIds] = useState<string[] | null>(null);
+  const [stale, setStale] = useState(false);
   const [resetTarget, setResetTarget] = useState<AccountSource | null>(null);
   const [rangeTarget, setRangeTarget] = useState<AccountSource | null>(null);
   const [rangeStart, setRangeStart] = useState('');
@@ -113,73 +117,69 @@ export function HistoryPage({
     }
   }, [initialBatchId, onClearInitialBatch]);
 
-  const fetchTasks = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      try {
-        const since = sinceDate ? Math.floor(new Date(`${sinceDate}T00:00:00`).getTime() / 1000) : undefined;
-        const until = untilDate
-          ? Math.floor(new Date(`${untilDate}T00:00:00`).getTime() / 1000) + 86400
-          : undefined;
+  const refresh = useLatestRequest(async (signal, silent: boolean = false) => {
+    if (!silent) setLoading(true);
+    try {
+      if (tab === 'accounts') {
+        const list = await api.listAccounts(signal);
+        if (signal.aborted) return;
+        setAccounts(list);
+        const valid = new Set(list.map((a) => a.id));
+        setSelectedAccounts((prev) => new Set([...prev].filter((id) => valid.has(id))));
+      } else {
+        const since = sinceDate ? new Date(sinceDate + 'T00:00:00') : null;
+        const until = untilDate ? new Date(untilDate + 'T00:00:00') : null;
+        if (until) until.setDate(until.getDate() + 1);
         const resp = await api.listTasks({
           keyword: keyword.trim() || undefined,
           batch_id: batchId.trim() || undefined,
           site: site || undefined,
           status: status || undefined,
-          since: since && Number.isFinite(since) ? since : undefined,
-          until: until && Number.isFinite(until) ? until : undefined,
+          since: since ? since.getTime() / 1000 : undefined,
+          until: until ? until.getTime() / 1000 : undefined,
           offset: (page - 1) * pageSize,
           limit: pageSize,
-        });
+        }, signal);
+        if (signal.aborted) return;
         setTasks(resp.items);
         setTotal(resp.total);
-      } catch (err) {
-        if (!silent) {
-          setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
-        }
-      } finally {
-        if (!silent) setLoading(false);
+        setPage(boundedPage(page, resp.total, pageSize));
       }
-    },
-    [batchId, keyword, page, pageSize, sinceDate, site, status, tCode, untilDate]
-  );
-
-  const fetchAccounts = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      try {
-        const list = await api.listAccounts();
-        setAccounts(list);
-        onAccountsLoaded?.(list);
-        setSelectedAccounts((prev) => {
-          if (prev.size === 0) return prev;
-          const valid = new Set(list.map((a) => a.id));
-          return new Set(Array.from(prev).filter((id) => valid.has(id)));
-        });
-      } catch (err) {
-        if (!silent) {
-          setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
-        }
-      } finally {
-        if (!silent) setLoading(false);
-      }
-    },
-    [onAccountsLoaded, tCode]
-  );
+      setStale(false);
+    } catch (err) {
+      if (signal.aborted) return;
+      setStale(true);
+      if (!silent) setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  });
 
   useEffect(() => {
-    if (tab === 'tasks') {
-      void fetchTasks(false);
-    } else {
-      void fetchAccounts(false);
-    }
-  }, [tab, fetchTasks, fetchAccounts]);
+    setTasks([]);
+    void refresh();
+  }, [tab, refresh, batchId, keyword, page, pageSize, sinceDate, site, status, untilDate]);
 
-  useForegroundPolling(
-    () => (tab === 'tasks' ? fetchTasks(true) : fetchAccounts(true)),
-    30000,
-    true
-  );
+  useForegroundPolling(() => refresh(true), 30000, true);
+
+  const failedIds = tasks.filter((task) => task.status === 'failed').map((task) => task.id);
+  const retryFailed = async () => {
+    if (busy || !retryIds?.length) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { results } = await api.batchAction('retry', retryIds);
+      const failed = results.filter((r) => r.error);
+      setNotice(t('queue.batchDone', { ok: results.length - failed.length, fail: failed.length }));
+      if (failed.length) setError(failed.map((r) => r.id.slice(0, 12) + ' · ' + tCode(r.error)).join(' / '));
+      await refresh(true);
+    } catch (err) {
+      setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+    } finally {
+      setRetryIds(null);
+      setBusy(false);
+    }
+  };
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const startIdx = total === 0 ? 0 : (page - 1) * pageSize + 1;
@@ -201,7 +201,7 @@ export function HistoryPage({
     setError(null);
     try {
       await api.taskAction(taskId, 'retry');
-      await fetchTasks(true);
+      await refresh(true);
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
@@ -217,7 +217,7 @@ export function HistoryPage({
       await api.deleteTask(deleteTarget.id);
       setDeleteTarget(null);
       setNotice(t('history.deletedNotice'));
-      await fetchTasks(true);
+      await refresh(true);
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
@@ -233,65 +233,71 @@ export function HistoryPage({
     [accounts, selectedAccounts]
   );
 
+  const prepareUpdates = (ids: number[]) => {
+    if (ids.length > 100) {
+      setError(t('accounts.overLimit'));
+      return;
+    }
+    setUpdates(accountUpdates(ids));
+    setSubmissionError(null);
+  };
+
   const handleCheckUpdates = async () => {
-    if (!updateConfirmIds || updateConfirmIds.length === 0 || busy) return;
+    if (!updates?.length || busy) return;
     setBusy(true);
     setError(null);
+    setSubmissionError(null);
     try {
-      const resp = await api.submitTasks(
-        updateConfirmIds.map((account_id) => ({
-          request_key: generateRequestKey(`inc-${account_id}`),
-          account_id,
-          mode: 'incremental',
-        }))
-      );
-      const ok = resp.results.filter((r) => !r.error).length;
-      const fail = resp.results.length - ok;
-      setNotice(t('accounts.updateSubmitted', { ok, fail }));
-      setUpdateConfirmIds(null);
+      const { results } = await api.submitTasks(updates);
+      const failures = results.flatMap((row, i) => {
+        if (!row.error) return [];
+        const id = updates[i].account_id;
+        const handle = accounts.find((a) => a.id === id)?.handle;
+        return ['@' + (handle ?? id) + ' (#' + id + ') · ' + tCode(row.error)];
+      });
+      setNotice(t('accounts.updateSubmitted', { ok: results.length - failures.length, fail: failures.length }));
+      if (failures.length) setError(failures.join(' / '));
+      setUpdates(null);
       setSelectedAccounts(new Set());
-      await fetchAccounts(true);
+      await refresh(true);
     } catch (err) {
-      setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+      setSubmissionError((err instanceof ApiError ? tCode(err.code) : tCode('network_error')) +
+        ' ' + t('common.unknownReceipt'));
     } finally {
       setBusy(false);
     }
   };
 
+  const closeRange = () => {
+    setRangeTarget(null);
+    setRangeRequest(null);
+    setSubmissionError(null);
+  };
+
   const handleRangeSubmit = async () => {
     if (!rangeTarget || busy) return;
     if (!rangeStart.trim() || !rangeEnd.trim()) {
-      setError(tCode('invalid_range'));
+      setSubmissionError(tCode('invalid_range'));
       return;
     }
+    const entry = rangeRequest ?? accountRange(rangeTarget.id, rangeStart, rangeEnd, rangeTz);
+    setRangeRequest(entry);
     setBusy(true);
+    setSubmissionError(null);
     setError(null);
     try {
-      const resp = await api.submitTasks([
-        {
-          request_key: generateRequestKey(`rng-${rangeTarget.id}`),
-          url: `https://x.com/${rangeTarget.handle}/media`,
-          mode: 'range',
-          start: rangeStart.trim(),
-          end: rangeEnd.trim(),
-          timezone: rangeTz,
-          auth: 'cookie',
-          media: rangeTarget.media,
-          target_subdir: rangeTarget.target || undefined,
-        },
-      ]);
-      const row = resp.results[0];
-      if (row?.error) {
-        setError(tCode(row.error));
+      const { results: [row] } = await api.submitTasks([entry]);
+      setRangeRequest(null);
+      if (row.error) {
+        setSubmissionError(tCode(row.error));
       } else {
         setNotice(t('accounts.updateSubmitted', { ok: 1, fail: 0 }));
-        setRangeTarget(null);
-        setRangeStart('');
-        setRangeEnd('');
-        await fetchAccounts(true);
+        closeRange();
+        await refresh(true);
       }
     } catch (err) {
-      setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+      setSubmissionError((err instanceof ApiError ? tCode(err.code) : tCode('network_error')) +
+        ' ' + t('common.unknownReceipt'));
     } finally {
       setBusy(false);
     }
@@ -312,7 +318,7 @@ export function HistoryPage({
       } else {
         onOpenDetail(detail.id);
       }
-      await fetchAccounts(true);
+      await refresh(true);
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
@@ -328,7 +334,7 @@ export function HistoryPage({
       await api.resetAccount(resetTarget.id);
       setNotice(t('accounts.resetDone', { handle: resetTarget.handle }));
       setResetTarget(null);
-      await fetchAccounts(true);
+      await refresh(true);
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
@@ -343,7 +349,7 @@ export function HistoryPage({
         <button
           type="button"
           className="button"
-          onClick={() => void (tab === 'tasks' ? fetchTasks(false) : fetchAccounts(false))}
+          onClick={() => void refresh()}
           disabled={loading}
         >
           <RefreshCw size={14} className={loading ? 'spin' : undefined} aria-hidden="true" />
@@ -351,6 +357,7 @@ export function HistoryPage({
         </button>
       </div>
 
+      {stale ? <p className="task-error" role="status">{t('common.stale')}</p> : null}
       <ErrorMessage message={error} onDismiss={() => setError(null)} />
       <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
 
@@ -372,7 +379,9 @@ export function HistoryPage({
           onClick={() => setTab('accounts')}
         >
           {t('history.tabAccounts')}
-          <span className="tasks-tab-pill">{accounts.length}</span>
+          {tab === 'accounts' && !loading && !stale ? (
+            <span className="tasks-tab-pill">{accounts.length}</span>
+          ) : null}
         </button>
       </div>
 
@@ -487,6 +496,12 @@ export function HistoryPage({
             </label>
 
             <div className="tasks-toolbar-actions">
+              {failedIds.length > 0 ? (
+                <button type="button" className="button" disabled={busy || !galleryEnabled || stale}
+                  onClick={() => setRetryIds(failedIds)}>
+                  {t('history.retryPage', { count: failedIds.length })}
+                </button>
+              ) : null}
               <button type="button" className="button" onClick={resetFilters}>
                 {t('history.resetFilters')}
               </button>
@@ -510,7 +525,6 @@ export function HistoryPage({
                 </thead>
                 <tbody>
                   {tasks.map((task) => {
-                    const c = summarizeCounts(task.counts);
                     const isTerminal =
                       task.status === 'completed' ||
                       task.status === 'failed' ||
@@ -542,23 +556,7 @@ export function HistoryPage({
                           <StatusBadge status={task.status} />
                         </td>
                         <td data-label={t('queue.colProgress')}>
-                          {task.kind === 'account' ? (
-                            <span className="dl-progress-text">
-                              {task.status === 'completed' && c.saved === 0 && c.failed === 0
-                                ? t('queue.progressNoNew')
-                                : `${t('queue.progressAccount', {
-                                    pages: task.pages,
-                                    saved: c.saved,
-                                    existing: c.existing,
-                                  })}${c.failed > 0 ? t('queue.progressFailedSuffix', { failed: c.failed }) : ''}`}
-                            </span>
-                          ) : (
-                            <span className="dl-progress-text">
-                              {c.total > 0
-                                ? t('queue.progressGallery', { saved: c.done, total: c.total })
-                                : t('queue.progressGalleryUnknown', { done: c.done })}
-                            </span>
-                          )}
+                          <TaskProgress task={task} />
                         </td>
                         <td data-label={t('queue.colSave')}>
                           <div className="tasks-path-sub">
@@ -594,7 +592,10 @@ export function HistoryPage({
                                 type="button"
                                 className="button danger-text"
                                 disabled={busy}
-                                onClick={() => setDeleteTarget(task)}
+                                onClick={() => {
+                                  setError(null);
+                                  setDeleteTarget(task);
+                                }}
                               >
                                 <Trash2 size={13} />
                                 {t('queue.actionDelete')}
@@ -672,7 +673,7 @@ export function HistoryPage({
                   type="button"
                   className="primary"
                   disabled={busy || !galleryEnabled || eligibleSelectedIds.length === 0}
-                  onClick={() => setUpdateConfirmIds(eligibleSelectedIds)}
+                  onClick={() => prepareUpdates(eligibleSelectedIds)}
                 >
                   <RefreshCw size={13} />
                   {t('accounts.batchCheckUpdates', { count: eligibleSelectedIds.length })}
@@ -681,7 +682,9 @@ export function HistoryPage({
             </div>
           ) : null}
 
-          {accounts.length === 0 ? (
+          {loading && !accounts.length ? (
+            <p className="muted">{t('common.loading')}</p>
+          ) : accounts.length === 0 ? (
             <Empty title={t('accounts.empty')} hint={t('accounts.emptyHint')} />
           ) : (
             <div className="tasks-table-wrap">
@@ -779,7 +782,7 @@ export function HistoryPage({
                                 setError(t('accounts.needFullScan'));
                                 return;
                               }
-                              setUpdateConfirmIds([acc.id]);
+                              prepareUpdates([acc.id]);
                             }}
                           >
                             <RefreshCw size={13} />
@@ -790,6 +793,7 @@ export function HistoryPage({
                             className="button"
                             disabled={busy || !galleryEnabled}
                             onClick={() => {
+                              setSubmissionError(null);
                               setRangeTarget(acc);
                               setRangeStart('');
                               setRangeEnd('');
@@ -802,7 +806,10 @@ export function HistoryPage({
                             type="button"
                             className="button danger-text"
                             disabled={busy || acc.unfinished > 0}
-                            onClick={() => setResetTarget(acc)}
+                            onClick={() => {
+                              setError(null);
+                              setResetTarget(acc);
+                            }}
                           >
                             {t('accounts.actionReset')}
                           </button>
@@ -818,7 +825,19 @@ export function HistoryPage({
       )}
 
       <ConfirmModal
+        open={retryIds !== null}
+        title={t('queue.batchRetry')}
+        description={t('queue.batchConfirmDesc', {
+          count: retryIds?.length ?? 0, action: t('queue.actionRetry'),
+        })}
+        busy={busy}
+        onConfirm={() => void retryFailed()}
+        onClose={() => setRetryIds(null)}
+      />
+
+      <ConfirmModal
         open={deleteTarget !== null}
+        error={error}
         title={t('history.deleteConfirmTitle')}
         description={t('history.deleteConfirmDesc')}
         confirmLabel={t('common.delete')}
@@ -829,16 +848,18 @@ export function HistoryPage({
       />
 
       <ConfirmModal
-        open={updateConfirmIds !== null}
+        open={updates !== null}
+        error={submissionError}
         title={t('accounts.updateConfirmTitle')}
-        description={t('accounts.updateConfirmDesc', { count: updateConfirmIds?.length ?? 0 })}
+        description={t('accounts.updateConfirmDesc', { count: updates?.length ?? 0 })}
         busy={busy}
         onConfirm={() => void handleCheckUpdates()}
-        onClose={() => setUpdateConfirmIds(null)}
+        onClose={() => { setUpdates(null); setSubmissionError(null); }}
       />
 
       <ConfirmModal
         open={resetTarget !== null}
+        error={error}
         title={t('accounts.resetConfirmTitle')}
         description={t('accounts.resetConfirmDesc', { handle: resetTarget?.handle ?? '' })}
         confirmLabel={t('common.reset')}
@@ -852,13 +873,13 @@ export function HistoryPage({
         open={rangeTarget !== null}
         title={t('accounts.rangeTitle', { handle: rangeTarget?.handle ?? '' })}
         description={t('accounts.rangeDesc')}
-        onClose={() => !busy && setRangeTarget(null)}
+        onClose={() => !busy && closeRange()}
         footer={
           <>
             <button
               type="button"
               className="button"
-              onClick={() => setRangeTarget(null)}
+              onClick={closeRange}
               disabled={busy}
             >
               {t('common.cancel')}
@@ -869,16 +890,18 @@ export function HistoryPage({
               onClick={() => void handleRangeSubmit()}
               disabled={busy}
             >
-              {t('accounts.rangeSubmit')}
+              {rangeRequest && !busy ? t('common.retrySubmission') : t('accounts.rangeSubmit')}
             </button>
           </>
         }
       >
+        <ErrorMessage message={submissionError} />
         <div className="settings-fields-grid" style={{ marginTop: 12 }}>
           <label className="settings-field">
             <span>{t('add.rowStart')}</span>
             <input
               type="text"
+              disabled={busy || !!rangeRequest}
               value={rangeStart}
               onChange={(e) => setRangeStart(e.target.value)}
               placeholder="2026-08-01"
@@ -888,6 +911,7 @@ export function HistoryPage({
             <span>{t('add.rowEnd')}</span>
             <input
               type="text"
+              disabled={busy || !!rangeRequest}
               value={rangeEnd}
               onChange={(e) => setRangeEnd(e.target.value)}
               placeholder="2026-08-31"
@@ -895,7 +919,8 @@ export function HistoryPage({
           </label>
           <label className="settings-field">
             <span>{t('add.rowTimezone')}</span>
-            <select value={rangeTz} onChange={(e) => setRangeTz(e.target.value)}>
+            <select disabled={busy || !!rangeRequest}
+              value={rangeTz} onChange={(e) => setRangeTz(e.target.value)}>
               {COMMON_TIMEZONES.map((tz) => (
                 <option key={tz} value={tz}>
                   {tz}

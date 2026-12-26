@@ -1,4 +1,5 @@
 import { useI18n } from '../i18n';
+import { ErrorMessage } from './Controls';
 import { Modal } from './Modal';
 
 interface ConfirmModalProps {
@@ -8,6 +9,7 @@ interface ConfirmModalProps {
   confirmLabel?: string;
   danger?: boolean;
   busy?: boolean;
+  error?: string | null;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -19,6 +21,7 @@ export function ConfirmModal({
   confirmLabel,
   danger = false,
   busy = false,
+  error,
   onConfirm,
   onClose,
 }: ConfirmModalProps) {
@@ -45,7 +48,7 @@ export function ConfirmModal({
         </>
       }
     >
-      <div />
+      <ErrorMessage message={error} />
     </Modal>
   );
 }

@@ -36,13 +36,11 @@ export function formatSpeedBytesPerSec(bpsBytes: number | null | undefined): str
  */
 export function formatLimitBps(bps: number, unlimitedLabel: string): string {
   if (!Number.isFinite(bps) || bps <= 0) return unlimitedLabel;
-  const mbps = bps / 1_000_000;
   const mbPerSec = bps / 8_000_000;
   if (mbPerSec >= 1) {
-    return `${trimDecimal(mbPerSec)} MB/s (${trimDecimal(mbps)} Mbps)`;
+    return `${bpsToInput(bps, 'MB/s')} MB/s (${bpsToInput(bps, 'Mbps')} Mbps)`;
   }
-  const kbPerSec = bps / 8_000;
-  return `${trimDecimal(kbPerSec)} KB/s (${trimDecimal(bps / 1000)} kbps)`;
+  return `${bpsToInput(bps, 'KB/s')} KB/s (${trimDecimal(bps / 1000, 3)} kbps)`;
 }
 
 export function trimDecimal(n: number, digits = 2): string {
@@ -52,9 +50,10 @@ export function trimDecimal(n: number, digits = 2): string {
 
 export function bpsToInput(bps: number, unit: RateUnit): string {
   if (!Number.isFinite(bps) || bps <= 0) return '0';
-  if (unit === 'MB/s') return trimDecimal(bps / 8_000_000, 3);
-  if (unit === 'Mbps') return trimDecimal(bps / 1_000_000, 3);
-  return trimDecimal(bps / 8_000, 2);
+  // One bit/s is exactly 0.000000125 MB/s. Round-trip every integer up to 10^12.
+  if (unit === 'MB/s') return trimDecimal(bps / 8_000_000, 9);
+  if (unit === 'Mbps') return trimDecimal(bps / 1_000_000, 6);
+  return trimDecimal(bps / 8_000, 6);
 }
 
 export function parseRateInput(
@@ -68,7 +67,7 @@ export function parseRateInput(
   if (!Number.isFinite(num) || num < 0) return { ok: false };
   const factor = unit === 'MB/s' ? 8_000_000 : unit === 'Mbps' ? 1_000_000 : 8_000;
   const bps = Math.round(num * factor);
-  if (!Number.isSafeInteger(bps) || bps < 0 || bps > 1e12) return { ok: false };
+  if (!Number.isSafeInteger(bps) || (num > 0 && bps === 0) || bps > 1e12) return { ok: false };
   return { ok: true, bps };
 }
 
@@ -139,12 +138,12 @@ export function taskDisplayTitle(task: TaskSummary): string {
 }
 
 export function summarizeCounts(counts: TaskCounts) {
-  const saved = (counts.published ?? 0) + (counts.verified ?? 0);
+  const saved = counts.published ?? 0;
+  const verified = counts.verified ?? 0;
   const existing = counts.skipped ?? 0;
   const failed = counts.failed ?? 0;
   const total = Object.values(counts).reduce<number>((sum, n) => sum + (n ?? 0), 0);
-  const done = saved + existing;
-  return { saved, existing, failed, total, done };
+  return { saved, verified, existing, failed, total };
 }
 
 export function generateRequestKey(prefix = 'web'): string {

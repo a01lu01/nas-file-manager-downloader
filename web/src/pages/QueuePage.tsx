@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -14,7 +14,8 @@ import {
   Settings,
   XCircle,
 } from 'lucide-react';
-import { progressValue } from '../../lib/task-progress.mjs';
+import { TaskProgress } from '../components/TaskProgress';
+import { boundedPage } from '../utils/requests';
 import { api, ApiError } from '../api/client';
 import { ConfirmModal } from '../components/ConfirmModal';
 import {
@@ -39,10 +40,9 @@ import {
   formatShortTime,
   formatSpeedBytesPerSec,
   isAuthPauseReason,
-  summarizeCounts,
   taskDisplayTitle,
 } from '../utils/format';
-import { useForegroundPolling } from '../utils/polling';
+import { useForegroundPolling, useLatestRequest } from '../utils/polling';
 
 type QueueFilter = 'all_active' | 'running' | 'pending' | 'cooling_down' | 'paused';
 
@@ -54,7 +54,7 @@ interface QueuePageProps {
   connected: boolean;
   lastUpdated: number | null;
   refreshTick: number;
-  onSystemStatusChange: (status: SystemStatus, connected: boolean, updatedAt: number | null) => void;
+  onSystemStatusChange: (status: SystemStatus | null, connected: boolean, updatedAt: number | null) => void;
   onOpenAddModal: () => void;
   onOpenDetail: (taskId: string) => void;
   onGoHistory: () => void;
@@ -76,6 +76,9 @@ export function QueuePage({
 }: QueuePageProps) {
   const { lang, t, tCode } = useI18n();
   const [filter, setFilter] = useState<QueueFilter>('all_active');
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const pageSize = 100;
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [recent, setRecent] = useState<TaskSummary[]>([]);
   const [counts, setCounts] = useState<StatusCounts>({
@@ -91,22 +94,27 @@ export function QueuePage({
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [controlBusy, setControlBusy] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [pendingBatchAction, setPendingBatchAction] = useState<TaskAction | null>(null);
+  const [batch, setBatch] = useState<{ action: TaskAction; ids: string[] } | null>(null);
+  const pendingBatchAction = batch?.action;
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
 
-  const fetchQueue = useCallback(
-    async (silent = false) => {
+  const fetchQueue = useLatestRequest(
+    async (signal, silent: boolean = false) => {
       if (!silent) setLoading(true);
       try {
         const statusParam: TaskStatus[] =
           filter === 'all_active' ? ACTIVE_STATUSES : [filter];
         const [sys, activeResp, recentResp] = await Promise.all([
-          api.systemStatus(),
-          api.listTasks({ status: statusParam, limit: 100, offset: 0 }),
-          api.listTasks({ status: TERMINAL_STATUSES, limit: 4, offset: 0 }),
+          api.systemStatus(signal),
+          api.listTasks({ status: statusParam, limit: pageSize, offset: (page - 1) * pageSize }, signal),
+          api.listTasks({ status: TERMINAL_STATUSES, limit: 4, offset: 0 }, signal),
         ]);
+        if (signal.aborted) return;
+        const validPage = boundedPage(page, activeResp.total, pageSize);
+        setTotal(activeResp.total);
+        if (validPage !== page) setPage(validPage);
         const now = Date.now() / 1000;
         onSystemStatusChange(sys, true, now);
         setTasks(activeResp.items);
@@ -122,25 +130,25 @@ export function QueuePage({
           return next;
         });
       } catch (err) {
-        if (err instanceof ApiError && err.status === 0) {
-          if (systemStatus) {
-            onSystemStatusChange(systemStatus, false, lastUpdated);
-          }
-        }
-        if (!silent) {
-          setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
-        }
+        if (signal.aborted) return;
+        onSystemStatusChange(systemStatus, false, lastUpdated);
+        if (!silent) setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
       } finally {
-        if (!silent) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
-    },
-    [filter, lastUpdated, onSystemStatusChange, systemStatus, tCode]
+    }
   );
 
+  const changeFilter = (value: QueueFilter) => {
+    setFilter(value);
+    setPage(1);
+  };
+
   useEffect(() => {
+    setTasks([]);
+    setSelectedIds(new Set());
     void fetchQueue(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filter, refreshTick]);
+  }, [fetchQueue, filter, page, refreshTick]);
 
   const pollInterval = counts.running > 0 ? 2500 : 10000;
   useForegroundPolling(() => fetchQueue(true), pollInterval, true);
@@ -188,18 +196,24 @@ export function QueuePage({
     }
   };
 
+  const confirmBatch = (action: TaskAction) => {
+    setError(null);
+    setBatch({ action, ids: Array.from(selectedIds) });
+  };
+
   const executeBatch = async () => {
-    if (!pendingBatchAction || selectedIds.size === 0 || controlBusy) return;
+    if (!batch || controlBusy) return;
     setControlBusy(true);
     setError(null);
     try {
-      const ids = Array.from(selectedIds);
-      const resp = await api.batchAction(pendingBatchAction, ids);
+      const resp = await api.batchAction(batch.action, batch.ids);
       const ok = resp.results.filter((r) => !r.error).length;
       const fail = resp.results.length - ok;
+      const failed = resp.results.filter((r) => r.error);
+      if (failed.length) setError(failed.map((r) => r.id.slice(0, 12) + ' · ' + tCode(r.error)).join(' / '));
       setNotice(t('queue.batchDone', { ok, fail }));
       setSelectedIds(new Set());
-      setPendingBatchAction(null);
+      setBatch(null);
       await fetchQueue(true);
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
@@ -234,47 +248,7 @@ export function QueuePage({
       .join(' · ');
   }, [systemStatus, nowSec, t]);
 
-  const renderProgress = (task: TaskSummary) => {
-    const c = summarizeCounts(task.counts);
-    if (task.kind === 'account') {
-      if (task.status === 'completed' && c.saved === 0 && c.failed === 0) {
-        return <span className="dl-progress-text">{t('queue.progressNoNew')}</span>;
-      }
-      const base = t('queue.progressAccount', {
-        pages: task.pages,
-        saved: c.saved,
-        existing: c.existing,
-      });
-      const failedSuffix = c.failed > 0 ? t('queue.progressFailedSuffix', { failed: c.failed }) : '';
-      return (
-        <div className="dl-progress-cell">
-          <span className="dl-progress-text">
-            {base}
-            {failedSuffix}
-          </span>
-          {task.status === 'running' && connected ? (
-            <span className="muted">{formatSpeedBytesPerSec(task.speed)}</span>
-          ) : null}
-        </div>
-      );
-    }
-
-    const pct = c.total > 0 ? progressValue((c.done / c.total) * 100) : null;
-    return (
-      <div className="dl-progress-cell">
-        <span className="dl-progress-text">
-          {c.total > 0
-            ? t('queue.progressGallery', { saved: c.done, total: c.total })
-            : t('queue.progressGalleryUnknown', { done: c.done })}
-          {c.failed > 0 ? t('queue.progressFailedSuffix', { failed: c.failed }) : ''}
-        </span>
-        {pct !== null ? <progress value={pct} max={100} /> : null}
-        {task.status === 'running' && connected ? (
-          <span className="muted">{formatSpeedBytesPerSec(task.speed)}</span>
-        ) : null}
-      </div>
-    );
-  };
+  const renderProgress = (task: TaskSummary) => <TaskProgress task={task} live={connected} />;
 
   const actionLabel = (action: TaskAction) => {
     if (action === 'pause') return t('queue.actionPause');
@@ -303,6 +277,9 @@ export function QueuePage({
 
       <ErrorMessage message={error} onDismiss={() => setError(null)} />
       <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
+      {!connected && lastUpdated ? (
+        <p className="task-error" role="status">{t('common.stale')}</p>
+      ) : null}
 
       {systemStatus && !galleryEnabled ? (
         <div className="dl-banner dl-banner-warn" role="status">
@@ -375,7 +352,11 @@ export function QueuePage({
           <div className="tasks-polling-meta">
             <span className="tasks-polling-pill">
               <span className={`tasks-polling-dot${connected ? ' is-live' : ''}`} />
-              <span>{connected ? t('queue.connected') : t('queue.disconnected')}</span>
+              <span>
+                {loading && !lastUpdated
+                  ? t('common.loading')
+                  : connected ? t('queue.connected') : t('queue.disconnected')}
+              </span>
             </span>
             {lastUpdated ? (
               <span>{t('queue.lastUpdated', { time: formatShortTime(lastUpdated, lang) })}</span>
@@ -409,7 +390,7 @@ export function QueuePage({
             <button
               type="button"
               className={`tasks-kpi is-running${filter === 'running' ? ' is-active' : ''}`}
-              onClick={() => setFilter(filter === 'running' ? 'all_active' : 'running')}
+              onClick={() => changeFilter(filter === 'running' ? 'all_active' : 'running')}
             >
               <span className="tasks-kpi-label">{t('queue.tabRunning')}</span>
               <span className="tasks-kpi-value">{counts.running}</span>
@@ -417,7 +398,7 @@ export function QueuePage({
             <button
               type="button"
               className={`tasks-kpi${filter === 'pending' ? ' is-active' : ''}`}
-              onClick={() => setFilter(filter === 'pending' ? 'all_active' : 'pending')}
+              onClick={() => changeFilter(filter === 'pending' ? 'all_active' : 'pending')}
             >
               <span className="tasks-kpi-label">{t('queue.tabPending')}</span>
               <span className="tasks-kpi-value">{counts.pending}</span>
@@ -425,7 +406,7 @@ export function QueuePage({
             <button
               type="button"
               className={`tasks-kpi${filter === 'cooling_down' ? ' is-active' : ''}`}
-              onClick={() => setFilter(filter === 'cooling_down' ? 'all_active' : 'cooling_down')}
+              onClick={() => changeFilter(filter === 'cooling_down' ? 'all_active' : 'cooling_down')}
             >
               <span className="tasks-kpi-label">{t('queue.tabCooling')}</span>
               <span className="tasks-kpi-value">{counts.cooling_down}</span>
@@ -433,7 +414,7 @@ export function QueuePage({
             <button
               type="button"
               className={`tasks-kpi${counts.paused > 0 ? ' is-attention' : ''}${filter === 'paused' ? ' is-active' : ''}`}
-              onClick={() => setFilter(filter === 'paused' ? 'all_active' : 'paused')}
+              onClick={() => changeFilter(filter === 'paused' ? 'all_active' : 'paused')}
             >
               <span className="tasks-kpi-label">{t('queue.tabPaused')}</span>
               <span className="tasks-kpi-value">{counts.paused}</span>
@@ -484,7 +465,7 @@ export function QueuePage({
             role="tab"
             aria-selected={filter === id}
             className={`tasks-tab${filter === id ? ' active' : ''}`}
-            onClick={() => setFilter(id)}
+            onClick={() => changeFilter(id)}
           >
             <span>{label}</span>
             <span className={`tasks-tab-pill${id === 'paused' && count > 0 ? ' is-attention' : ''}`}>
@@ -511,7 +492,7 @@ export function QueuePage({
               <button
                 type="button"
                 className="button"
-                onClick={() => setPendingBatchAction('pause')}
+                onClick={() => confirmBatch('pause')}
                 disabled={controlBusy}
               >
                 <Pause size={13} />
@@ -520,7 +501,7 @@ export function QueuePage({
               <button
                 type="button"
                 className="button"
-                onClick={() => setPendingBatchAction('resume')}
+                onClick={() => confirmBatch('resume')}
                 disabled={controlBusy}
               >
                 <Play size={13} />
@@ -529,7 +510,7 @@ export function QueuePage({
               <button
                 type="button"
                 className="button"
-                onClick={() => setPendingBatchAction('retry')}
+                onClick={() => confirmBatch('retry')}
                 disabled={controlBusy}
               >
                 <RotateCcw size={13} />
@@ -538,7 +519,7 @@ export function QueuePage({
               <button
                 type="button"
                 className="danger"
-                onClick={() => setPendingBatchAction('cancel')}
+                onClick={() => confirmBatch('cancel')}
                 disabled={controlBusy}
               >
                 <XCircle size={13} />
@@ -548,7 +529,7 @@ export function QueuePage({
           </div>
         ) : null}
 
-        {tasks.length === 0 ? (
+        {loading && !tasks.length ? <p className="muted">{t('common.loading')}</p> : tasks.length === 0 ? (
           <Empty
             title={filter === 'all_active' ? t('queue.emptyActive') : t('queue.emptyFiltered')}
             hint={filter === 'all_active' && galleryEnabled ? t('queue.emptyActiveHint') : undefined}
@@ -710,6 +691,20 @@ export function QueuePage({
             </table>
           </div>
         )}
+        {total > pageSize ? (
+          <div className="tasks-pagination">
+            <span>{t('history.paginationInfo', {
+              start: (page - 1) * pageSize + 1, end: Math.min(total, page * pageSize), total,
+            })}</span>
+            <div className="tasks-page-buttons">
+              <button type="button" className="button" disabled={loading || page === 1}
+                onClick={() => setPage(page - 1)}>{t('history.prevPage')}</button>
+              <span>{page} / {Math.ceil(total / pageSize)}</span>
+              <button type="button" className="button" disabled={loading || page * pageSize >= total}
+                onClick={() => setPage(page + 1)}>{t('history.nextPage')}</button>
+            </div>
+          </div>
+        ) : null}
       </section>
 
       <div className="dl-section-header">
@@ -795,7 +790,8 @@ export function QueuePage({
       </section>
 
       <ConfirmModal
-        open={pendingBatchAction !== null}
+        open={batch !== null}
+        error={error}
         title={
           pendingBatchAction
             ? t('queue.batchConfirmTitle', { action: actionLabel(pendingBatchAction) })
@@ -804,7 +800,7 @@ export function QueuePage({
         description={
           pendingBatchAction
             ? t('queue.batchConfirmDesc', {
-                count: selectedIds.size,
+                count: batch.ids.length,
                 action: actionLabel(pendingBatchAction),
               })
             : ''
@@ -812,7 +808,7 @@ export function QueuePage({
         danger={pendingBatchAction === 'cancel'}
         busy={controlBusy}
         onConfirm={() => void executeBatch()}
-        onClose={() => setPendingBatchAction(null)}
+        onClose={() => setBatch(null)}
       />
     </div>
   );

@@ -20,7 +20,7 @@ from pydantic import Field
 
 from . import credentials, queue, scheduler, storage, web
 from .db import Store, settings, task_row
-from .models import Fault, Model, Settings, Site, require
+from .models import Fault, Model, Settings, Site, digest, require
 
 VERSION = "0.1.0"
 ENGINE_VERSION = version("gallery-dl")
@@ -44,6 +44,28 @@ class Bulk(Model):
     action: Action
     ids: list[str] = Field(min_length=1, max_length=100)
     confirm_count: int = Field(ge=1, le=100)
+
+
+class ResumeWaiting(Model):
+    token: str = Field(min_length=64, max_length=64)
+    ids: list[str] = Field(min_length=1, max_length=100)
+
+
+WAITING_AUTH = """status='paused' AND reason IN
+    ('credential_required','credential_invalid','credential_changed','credential_unavailable')"""
+
+
+def waiting_snapshot(db, site):
+    cred = credentials.get(db, site)
+    require(cred and not cred["invalid"], "credential_required", 409)
+    ids = [
+        row[0]
+        for row in db.execute(
+            f"SELECT id FROM tasks WHERE site=? AND auth='cookie' AND {WAITING_AUTH} ORDER BY id",
+            (site,),
+        )
+    ]
+    return {"ids": ids, "token": digest([site, cred["revision"], ids])}
 
 
 class Reset(Model):
@@ -242,12 +264,20 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
         with store.connection() as db:
             return settings(db)
 
+    @app.get("/api/settings/gallery-impact")
+    def gallery_impact():
+        with store.connection() as db:
+            return {"count": queue.gallery_impact(db)}
+
     @app.put("/api/settings")
-    def write_settings(body: Settings):
+    def write_settings(body: Settings, confirm_count: int | None = Query(None, ge=0)):
         if body.default_target_subdir:
             target = storage.safe(store, Path("galleries") / body.default_target_subdir)
             require(not target.exists() or target.is_dir(), "invalid_directory")
         with store.connection(True) as db:
+            if not body.channels.gallery.enabled and settings(db).channels.gallery.enabled:
+                count = queue.gallery_impact(db)
+                require(count == (confirm_count or 0), "confirm_affected_tasks", 409)
             db.execute("UPDATE settings SET config=?", (body.model_dump_json(),))
             queue.sync_controls(db)
             return body
@@ -454,18 +484,42 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
         with store.connection() as db:
             return [
                 dict(r)
-                for r in db.execute("""
+                for r in db.execute(f"""
                     SELECT c.site,c.entries,c.updated,c.invalid,c.earliest_expiry,c.last_verified,
                            count(t.id) AS affected,
-                           count(t.id) FILTER (WHERE t.status='paused' AND t.reason IN
-                              ('credential_required','credential_invalid','credential_changed',
-                               'credential_unavailable')) AS waiting_auth
+                           count(t.id) FILTER (WHERE {WAITING_AUTH}) AS waiting_auth
                     FROM site_credentials c
                     LEFT JOIN tasks t ON t.site=c.site AND t.auth='cookie'
                         AND t.status IN ('running','pending','paused','cooling_down')
                     GROUP BY c.site ORDER BY c.site
                 """)
             ]
+
+    @app.get("/api/cookies/{site}/waiting")
+    def waiting(site: Site):
+        with store.connection() as db:
+            return waiting_snapshot(db, site)
+
+    @app.post("/api/cookies/{site}/resume")
+    def resume_waiting(site: Site, body: ResumeWaiting):
+        # Under the writer lock, match both the exact waiting set and the credential
+        # revision. Never resume a task that was manually paused after confirmation.
+        with store.connection(True) as db:
+            snapshot = waiting_snapshot(db, site)
+            require(
+                body.token == snapshot["token"]
+                and len(set(body.ids)) == len(body.ids)
+                and set(body.ids).issubset(snapshot["ids"]),
+                "confirm_affected_tasks",
+                409,
+            )
+            results = []
+            for tid in body.ids:
+                try:
+                    results.append(queue.action(store, db, tid, "resume"))
+                except Fault as exc:
+                    results.append({"id": tid, "error": exc.code})
+            return {"results": results, "token": waiting_snapshot(db, site)["token"]}
 
     @app.post("/api/cookies/import")
     async def upload(request: Request, site: Site, confirm_count: int | None = None):

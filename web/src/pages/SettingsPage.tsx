@@ -1,9 +1,10 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { Gauge, Info, RefreshCw, Save } from 'lucide-react';
 import { formatExactSizeInput, parseSizeInput } from '../../lib/size-input.mjs';
-import { api, ApiError } from '../api/client';
+import { api, ApiError, saveSettings } from '../api/client';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { ErrorMessage, NoticeBanner } from '../components/Controls';
+import { useLatestRequest } from '../utils/polling';
 import { useI18n } from '../i18n';
 import type { OutputFormat, SettingsData, SystemStatus } from '../types';
 import {
@@ -15,12 +16,13 @@ import {
 
 interface SettingsPageProps {
   systemStatus: SystemStatus | null;
-  onSettingsSaved: (settings: SettingsData, system: SystemStatus) => void;
+  onSettingsSaved: (settings: SettingsData, system: SystemStatus | null) => void;
 }
 
 export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProps) {
   const { t, tCode } = useI18n();
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -58,30 +60,36 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
     setMinFreeInput(formatExactSizeInput(cfg.min_free_bytes) || '0');
   }, []);
 
-  const loadSettings = useCallback(async () => {
+  const loadSettings = useLatestRequest(async (signal) => {
     setLoading(true);
+    setLoaded(false);
     setError(null);
     try {
-      const cfg = await api.getSettings();
+      const cfg = await api.getSettings(signal);
+      if (signal.aborted) return;
       applyFromData(cfg, rateUnit);
+      setLoaded(true);
     } catch (err) {
-      setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+      if (!signal.aborted) setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  }, [applyFromData, rateUnit, tCode]);
+  });
 
   useEffect(() => {
     void loadSettings();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadSettings]);
 
   const handleRateUnitChange = (nextUnit: RateUnit) => {
     const g = parseRateInput(globalLimitInput, rateUnit);
     const ch = parseRateInput(galleryLimitInput, rateUnit);
+    if (!g.ok || !ch.ok) {
+      setError(t('settings.validationRate'));
+      return;
+    }
     setRateUnit(nextUnit);
-    if (g.ok) setGlobalLimitInput(bpsToInput(g.bps, nextUnit));
-    if (ch.ok) setGalleryLimitInput(bpsToInput(ch.bps, nextUnit));
+    setGlobalLimitInput(bpsToInput(g.bps, nextUnit));
+    setGalleryLimitInput(bpsToInput(ch.bps, nextUnit));
   };
 
   const effectivePreview = useMemo(() => {
@@ -183,52 +191,43 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
     };
   };
 
-  const commitSave = async (payload: SettingsData) => {
+  const commitSave = async (payload: SettingsData, confirmed?: number) => {
+    if (!loaded || loading || saving) return;
     setSaving(true);
     setError(null);
     setNotice(null);
     try {
-      const saved = await api.putSettings(payload);
-      const sys = await api.systemStatus();
+      const result = await saveSettings(payload, initialEnabled, confirmed);
+      if (result.confirmation !== undefined) {
+        setPendingPayload(payload);
+        setDisableConfirmCount(result.confirmation);
+        return;
+      }
+      const { saved } = result;
       applyFromData(saved, rateUnit);
-      onSettingsSaved(saved, sys);
       setNotice(t('settings.savedNotice'));
-      setDisableConfirmCount(null);
-      setPendingPayload(null);
+      const sys = await api.systemStatus().catch(() => null);
+      onSettingsSaved(saved, sys);
+      if (!sys) setError(t('settings.statusUnavailable'));
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
+      if (confirmed !== undefined) {
+        setDisableConfirmCount(null);
+        setPendingPayload(null);
+      }
       setSaving(false);
     }
   };
 
-  const handleSubmit = async (e: FormEvent) => {
+  const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (saving) return;
-    setError(null);
-    setNotice(null);
+    if (!loaded || saving || loading) return;
     const payload = buildValidatedPayload();
-    if (!payload) return;
-
-    // Confirm before disabling gallery channel if active tasks exist
-    if (initialEnabled && !payload.channels.gallery.enabled) {
-      try {
-        const active = await api.listTasks({
-          status: ['running', 'pending', 'cooling_down'],
-          limit: 1,
-        });
-        if (active.total > 0) {
-          setPendingPayload(payload);
-          setDisableConfirmCount(active.total);
-          return;
-        }
-      } catch {
-        // Proceed to let backend validate if status lookup failed
-      }
-    }
-
-    await commitSave(payload);
+    if (payload) void commitSave(payload);
   };
+
+  const disabled = saving || loading || !loaded;
 
   return (
     <div className="tasks-page">
@@ -265,7 +264,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
                 type="checkbox"
                 checked={galleryEnabled}
                 onChange={(e) => setGalleryEnabled(e.target.checked)}
-                disabled={saving}
+                disabled={disabled}
               />
               <span>{galleryEnabled ? t('common.enabled') : t('common.disabled')}</span>
             </label>
@@ -286,7 +285,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
               <select
                 value={rateUnit}
                 onChange={(e) => handleRateUnitChange(e.target.value as RateUnit)}
-                disabled={saving}
+                disabled={disabled}
               >
                 <option value="MB/s">MB/s</option>
                 <option value="Mbps">Mbps</option>
@@ -303,7 +302,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
                 inputMode="decimal"
                 value={globalLimitInput}
                 onChange={(e) => setGlobalLimitInput(e.target.value)}
-                disabled={saving}
+                disabled={disabled}
               />
             </label>
 
@@ -316,7 +315,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
                 inputMode="decimal"
                 value={galleryLimitInput}
                 onChange={(e) => setGalleryLimitInput(e.target.value)}
-                disabled={saving}
+                disabled={disabled}
               />
             </label>
           </div>
@@ -344,7 +343,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
                 value={defaultTarget}
                 onChange={(e) => setDefaultTarget(e.target.value)}
                 placeholder={t('settings.defaultTargetPlaceholder')}
-                disabled={saving}
+                disabled={disabled}
               />
             </label>
 
@@ -353,7 +352,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
               <select
                 value={outputFormat}
                 onChange={(e) => setOutputFormat(e.target.value as OutputFormat)}
-                disabled={saving}
+                disabled={disabled}
               >
                 <option value="folder">{t('format.folder')}</option>
                 <option value="cbz">{t('format.cbz')}</option>
@@ -367,10 +366,10 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
                 type="number"
                 min={0}
                 max={60000}
-                step={100}
+                step={1}
                 value={requestIntervalMs}
                 onChange={(e) => setRequestIntervalMs(e.target.value)}
-                disabled={saving}
+                disabled={disabled}
               />
             </label>
 
@@ -380,10 +379,10 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
                 type="number"
                 min={0}
                 max={60000}
-                step={100}
+                step={1}
                 value={itemIntervalMs}
                 onChange={(e) => setItemIntervalMs(e.target.value)}
-                disabled={saving}
+                disabled={disabled}
               />
             </label>
 
@@ -395,7 +394,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
                 max={10}
                 value={maxRetries}
                 onChange={(e) => setMaxRetries(e.target.value)}
-                disabled={saving}
+                disabled={disabled}
               />
             </label>
 
@@ -407,7 +406,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
                 max={1440}
                 value={cooldownMinutes}
                 onChange={(e) => setCooldownMinutes(e.target.value)}
-                disabled={saving}
+                disabled={disabled}
               />
             </label>
 
@@ -417,14 +416,14 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
                 type="text"
                 value={minFreeInput}
                 onChange={(e) => setMinFreeInput(e.target.value)}
-                disabled={saving}
+                disabled={disabled}
               />
               <span className="muted">{t('settings.minFreeSpaceHint')}</span>
             </label>
           </div>
 
           <div className="settings-footer">
-            <button type="submit" className="primary" disabled={saving || loading}>
+            <button type="submit" className="primary" disabled={disabled}>
               <Save size={15} aria-hidden="true" />
               <span>{saving ? t('common.saving') : t('common.save')}</span>
             </button>
@@ -461,7 +460,7 @@ export function SettingsPage({ systemStatus, onSettingsSaved }: SettingsPageProp
         danger
         busy={saving}
         onConfirm={() => {
-          if (pendingPayload) void commitSave(pendingPayload);
+          if (pendingPayload && disableConfirmCount !== null) void commitSave(pendingPayload, disableConfirmCount);
         }}
         onClose={() => {
           setDisableConfirmCount(null);

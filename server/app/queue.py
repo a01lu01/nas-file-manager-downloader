@@ -13,6 +13,12 @@ from .storage import check_disk
 
 ACTIVE = ("pending", "running", "cooling_down")
 TERMINAL = ("failed", "completed", "cancelled")
+CONTROLLED = """status IN ('running','pending','cooling_down')
+    OR (status='paused' AND reason='system')"""
+
+
+def gallery_impact(db):
+    return db.execute(f"SELECT count(*) FROM tasks WHERE {CONTROLLED}").fetchone()[0]
 
 
 def normalize(db, entry, cfg):
@@ -147,6 +153,16 @@ def submit(store, rows, preview=False):
                     reason = "system"
                 status = "paused" if reason else "pending"
                 if preview:
+                    if data["kind"] == "account" and data["scope"]:
+                        # A handle alone can belong to several histories or be reassigned.
+                        matches = db.execute(
+                            """SELECT checked FROM account_sources
+                               WHERE handle=:handle AND scope=:scope AND target=:target
+                               AND media=:media LIMIT 2""",
+                            data,
+                        ).fetchall()
+                        if len(matches) == 1:
+                            answer["last_success_until"] = matches[0]["checked"]
                     answer.update(status=status, reason=reason)
                     continue
                 if data["account_id"]:
@@ -196,8 +212,9 @@ def submit(store, rows, preview=False):
 def sync_controls(db):
     enabled = settings(db).channels.gallery.enabled
     blocked = paused(db)
-    for row in db.execute("""SELECT id,status,reason,next_run FROM tasks WHERE
-        status IN ('running','pending','cooling_down') OR (status='paused' AND reason='system')""").fetchall():
+    for row in db.execute(
+        f"SELECT id,status,reason,next_run FROM tasks WHERE {CONTROLLED}"
+    ).fetchall():
         if not enabled:
             transition(db, row["id"], "paused", "channel_disabled")
         elif blocked and row["status"] != "paused":

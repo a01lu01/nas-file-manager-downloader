@@ -26,7 +26,26 @@ import { HistoryPage } from './pages/HistoryPage';
 import { LoginPage } from './pages/LoginPage';
 import { QueuePage } from './pages/QueuePage';
 import { SettingsPage } from './pages/SettingsPage';
-import type { AccountSource, PageId, SettingsData, SystemStatus } from './types';
+import type { PageId, SystemStatus } from './types';
+
+const LOGOUT_PENDING = 'nfm-downloader-logout-pending';
+
+function pendingLogout() {
+  try {
+    return sessionStorage.getItem(LOGOUT_PENDING) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function rememberLogout(pending: boolean) {
+  try {
+    if (pending) sessionStorage.setItem(LOGOUT_PENDING, '1');
+    else sessionStorage.removeItem(LOGOUT_PENDING);
+  } catch {
+    // The in-memory lock still protects the current page.
+  }
+}
 
 function pageFromPathname(pathname: string): PageId {
   if (pathname.startsWith('/history')) return 'history';
@@ -50,10 +69,10 @@ export function App() {
   const [version, setVersion] = useState('0.1.0');
 
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
-  const [connected, setConnected] = useState(true);
+  const [connected, setConnected] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
-  const [settingsData, setSettingsData] = useState<SettingsData | null>(null);
-  const [accounts, setAccounts] = useState<AccountSource[]>([]);
+  const [locked, setLocked] = useState(pendingLogout);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
@@ -104,75 +123,75 @@ export function App() {
     [lang, setLang]
   );
 
-  const loadWorkspaceBootstrap = useCallback(async () => {
-    try {
-      const [sys, cfg, accs] = await Promise.all([
-        api.systemStatus(),
-        api.getSettings(),
-        api.listAccounts(),
-      ]);
-      setSystemStatus(sys);
-      setVersion(sys.version);
-      setConnected(true);
-      setLastUpdated(Date.now() / 1000);
-      setSettingsData(cfg);
-      setAccounts(accs);
-    } catch {
-      // Page-level fetches will surface detailed errors
-    }
+  const clearWorkspace = useCallback(() => {
+    setAuthenticated(false);
+    setSystemStatus(null);
+    setConnected(false);
+    setLastUpdated(null);
+    setAddModalOpen(false);
+    setDetailTaskId(null);
+    setHistoryBatchId(null);
   }, []);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => {
-      setAuthenticated(false);
-      setAddModalOpen(false);
-      setDetailTaskId(null);
-    });
+    setUnauthorizedHandler(clearWorkspace);
     return () => setUnauthorizedHandler(null);
-  }, []);
+  }, [clearWorkspace]);
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     const check = async () => {
       try {
-        const res = await api.authStatus();
-        if (!active) return;
-        setVersion(res.version || '0.1.0');
-        setAuthenticated(res.authenticated);
-        if (res.authenticated) {
-          await loadWorkspaceBootstrap();
+        const res = await api.authStatus(signal);
+        if (signal.aborted) return;
+        setVersion(res.version);
+        if (!res.authenticated) {
+          rememberLogout(false);
+          setLocked(false);
         }
+        setAuthenticated(res.authenticated && !pendingLogout());
       } catch {
-        if (!active) return;
-        setAuthenticated(false);
+        if (!signal.aborted) setAuthenticated(false);
       } finally {
-        if (active) setCheckingAuth(false);
+        if (!signal.aborted) setCheckingAuth(false);
       }
     };
     void check();
-    return () => {
-      active = false;
-    };
-  }, [loadWorkspaceBootstrap]);
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!authenticated || page === 'queue') return;
+    const controller = new AbortController();
+    api.systemStatus(controller.signal).then((sys) => {
+      if (!controller.signal.aborted) setSystemStatus(sys);
+    }).catch(() => {
+      if (!controller.signal.aborted) setConnected(false);
+    });
+    return () => controller.abort();
+  }, [authenticated, page]);
 
   const handleLogout = async () => {
+    if (loggingOut) return;
+    rememberLogout(true);
+    setLocked(true);
+    setLoggingOut(true);
+    clearWorkspace();
     try {
       await api.logout();
+      rememberLogout(false);
+      setLocked(false);
     } catch {
-      // Ignore network errors on logout
+      // Keep the workspace unmounted until logout is confirmed.
+    } finally {
+      setLoggingOut(false);
     }
-    setAuthenticated(false);
-    setSystemStatus(null);
-    setSettingsData(null);
-    setAccounts([]);
-    setAddModalOpen(false);
-    setDetailTaskId(null);
   };
 
   const handleAuthenticated = () => {
     setAuthenticated(true);
     navigate('queue');
-    void loadWorkspaceBootstrap();
   };
 
   const galleryEnabled = systemStatus?.channels.gallery.enabled ?? false;
@@ -182,6 +201,17 @@ export function App() {
       {checkingAuth ? (
         <div className="startup">
           <Loader2 size={24} className="spin" aria-label={i18nValue.t('common.loading')} />
+        </div>
+      ) : locked ? (
+        <div className="login-page">
+          <section className="login-panel">
+            <Brand version={version} />
+            <p role="status">{i18nValue.t(loggingOut ? 'login.loggingOut' : 'login.logoutUnknown')}</p>
+            <button type="button" className="primary" disabled={loggingOut}
+              onClick={() => void handleLogout()}>
+              {i18nValue.t('login.retryLogout')}
+            </button>
+          </section>
         </div>
       ) : !authenticated ? (
         <LoginPage
@@ -194,7 +224,7 @@ export function App() {
         <div className="app-shell">
           <aside className="sidebar">
             <Brand version={version} />
-            <nav className="main-nav" aria-label="Main">
+            <nav className="main-nav" aria-label={i18nValue.t('nav.main')}>
               <button
                 type="button"
                 className={page === 'queue' ? 'active' : undefined}
@@ -258,7 +288,7 @@ export function App() {
                   refreshTick={queueRefreshTick}
                   onSystemStatusChange={(sys, isConn, ts) => {
                     setSystemStatus(sys);
-                    setVersion(sys.version);
+                    if (sys) setVersion(sys.version);
                     setConnected(isConn);
                     setLastUpdated(ts);
                   }}
@@ -276,7 +306,6 @@ export function App() {
                   galleryEnabled={galleryEnabled}
                   onClearInitialBatch={() => setHistoryBatchId(null)}
                   onOpenDetail={(id) => setDetailTaskId(id)}
-                  onAccountsLoaded={setAccounts}
                 />
               ) : null}
 
@@ -288,9 +317,17 @@ export function App() {
                 <SettingsPage
                   systemStatus={systemStatus}
                   onSettingsSaved={(cfg, sys) => {
-                    setSettingsData(cfg);
-                    setSystemStatus(sys);
-                    setVersion(sys.version);
+                    if (sys) {
+                      setSystemStatus(sys);
+                      setVersion(sys.version);
+                    } else {
+                      setConnected(false);
+                      setSystemStatus((prev) => prev && ({
+                        ...prev, channels: { ...prev.channels, gallery: {
+                          ...prev.channels.gallery, ...cfg.channels.gallery,
+                        } },
+                      }));
+                    }
                   }}
                 />
               ) : null}
@@ -299,9 +336,6 @@ export function App() {
 
           <AddGalleryModal
             open={addModalOpen}
-            defaultOutputFormat={settingsData?.output_format ?? 'folder'}
-            defaultTargetSubdir={settingsData?.default_target_subdir ?? ''}
-            accounts={accounts}
             onClose={() => setAddModalOpen(false)}
             onSubmitted={() => {
               setQueueRefreshTick((n) => n + 1);
@@ -313,7 +347,7 @@ export function App() {
             }}
           />
 
-          <TaskDetailModal taskId={detailTaskId} onClose={() => setDetailTaskId(null)} />
+          <TaskDetailModal key={detailTaskId} taskId={detailTaskId} onClose={() => setDetailTaskId(null)} />
         </div>
       )}
     </I18nContext.Provider>
