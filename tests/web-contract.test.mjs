@@ -126,7 +126,9 @@ test('unconfirmed login, logout, deletion and incomplete receipts cannot succeed
   await assert.rejects(api.submitTasks([{ url: profile }]), { code: 'invalid_response' });
   for (const row of [{ ...account, kind: 'unknown' }, { ...account, media: [] }]) {
     respond = () => json({ results: [row] });
-    await assert.rejects(api.resolve([{ url: profile }]), { code: 'invalid_response' });
+    const sites = [{ key: account.site, kinds: ['account'], media: account.media,
+      cookie_required: ['account'], cookie_domains: ['x.com'] }];
+    await assert.rejects(api.resolve([{ url: profile }], sites), { code: 'invalid_response' });
   }
   respond = () => json({ authenticated: true });
   await assert.rejects(api.logout(), { code: 'invalid_response' });

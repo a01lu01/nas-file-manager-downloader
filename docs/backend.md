@@ -34,7 +34,9 @@ export COOKIE_SECURE=false
 1. 在仓库根目录运行 `docker build -f server/Dockerfile -t nfm-downloader:local .`。参照 [Compose](../deploy/compose.example.yaml) 和[环境变量](../deploy/.env.example) 在 `deploy/` 准备私有 `.env`，填写镜像标签、非 root UID/GID 和对外 HTTPS 源。
 2. 准备上述三个私有目录和密码文件。确认容器 UID 能读密码文件、读写配置卷和下载卷。密码文件仅向该用户开放读取权限。只把 `downloads/galleries/` 提供给 NAS 共享。暂存区和成品位于同一个支持排他重命名的文件系统。不要让不受信任的用户写入服务管理的目录。
 3. 在 `deploy/` 运行 `docker compose -f compose.example.yaml config --quiet` 和 `docker compose -f compose.example.yaml up -d`。只映射本机回环端口。通过 `GET /api/health` 确认进程可用。健康检查不代表站点授权可用。
-4. 备份前停服，完整保存配置目录、下载卷和密码文件，限制备份访问权限。有 WAL 时不能只复制单个数据库文件。首次从上一版启动时自动补齐授权摘要字段，保留原有任务与授权。旧授权没有可核对的成功访问时间，初始为 `null`。
+4. 备份前停服，完整保存配置目录、下载卷和密码文件，限制备份访问权限。有 WAL 时不能只复制单个数据库文件。0.1.0 升级到 0.1.1 无需迁移数据表。更新镜像时一并更新管理页和后端。更早版本的授权若无成功访问时间，初始为 `null`。
+
+可选的 `dns` 配置见 [Compose 示例](../deploy/compose.example.yaml)。若 NAS 使用透明代理或自定义 DNS，可取消注释并填入容器能访问的解析器地址。[Docker 的 DNS 说明](https://docs.docker.com/engine/network/#dns-services)指出，容器内的 `127.0.0.1` 指向容器自身。自定义 DNS 不会放宽下载器的出站检查，若代理返回私网地址，请为站点配置返回真实公网地址的解析规则。
 
 ## 调用方式
 
@@ -46,7 +48,7 @@ export COOKIE_SECURE=false
 | POST `/auth/login`、POST `/auth/logout` | 提交 `{"password":"…"}`，保留响应中的会话 Cookie。退出时无请求体 |
 | GET、PUT `/settings` | 先读取后整体写回，未提供的字段恢复默认值。设置 `channels.gallery.enabled=true` 开启画廊 |
 | GET `/settings/gallery-impact` | 返回关闭画廊时将受影响的任务数 `{"count":N}`。含运行、排队、冷却和系统暂停，排除手动暂停和待授权 |
-| GET `/system/status` | 观察可用通道、速率、限速、暂停标记、站点冷却和剩余空间 |
+| GET `/system/status` | 查看 `sites`、可用通道、速率、限速、暂停标记、站点冷却和剩余空间。站点字段见[站点接入与验证](0.1.1-sites.md) |
 | POST `/system/pause` | `{"scope":"global","paused":true}`，也支持 `gallery`。解除两级暂停后仅恢复系统暂停的任务 |
 | POST `/resolve`、POST `/tasks` | 相同的单行或批量格式。预检不联网、不写任务，入队按行返回结果 |
 | GET `/tasks` | 按 `batch_id, account_id, site, status, channel, engine, keyword, since, until, offset, limit` 查询。时间条件按创建时间，单位为 Unix 秒 |
@@ -77,6 +79,8 @@ export COOKIE_SECURE=false
 队列每页最多 100 条。下载记录的批量重试仅针对当前页的失败任务。下载执行时逐步发现媒体，`counts.verified` 表示已核验、`counts.published` 表示已保存、`counts.skipped` 表示已存在。已发现数量不能用作最终总量。
 
 ### 导入授权
+
+管理页提供「自动识别并导入」。浏览器根据所有 Cookie 行的域名匹配站点，支持 `#HttpOnly_` 前缀。已过期行也参与域名检查。无法唯一匹配时不会自动选择或发送文件。多站混合文件需要重新按站点导出。若多个站点共用同一域名，可从对应的站点卡片手动选择。确认后客户端仍指定站点，服务端重新校验整份文件和替换影响范围。
 
 只接受本人主动导出的单站点 Netscape Cookie 文件，最大 512 KiB。用 `POST /cookies/import?site=x` 上传原始文件内容或 multipart 的 `file` 字段。ArtStation 使用 `site=artstation`。拒绝无关域、错误格式及全部过期的文件。X 使用 x.com 域的登录资料，需有根路径可用的 auth_token 和 ct0。twid 可用于判断替换前后是否是同一登录身份。身份不明时，采用独立的修订范围，不合并旧账号的更新记录。
 

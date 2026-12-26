@@ -1,4 +1,16 @@
-export type SiteKey = 'artstation' | 'x';
+export type SiteKey = string;
+
+export interface SiteInfo {
+  key: SiteKey;
+  label: string;
+  kinds: TaskKind[];
+  media: MediaKind[];
+  cookie_domains: string[];
+  cookie_required: TaskKind[];
+  default_visible: boolean;
+  examples: string[];
+}
+
 export type OutputFormat = 'folder' | 'cbz' | 'zip';
 export type MediaKind = 'photo' | 'animated_gif' | 'video';
 export type TaskMode = 'all' | 'range' | 'incremental';
@@ -50,6 +62,7 @@ export interface ChannelRuntimeStatus extends ChannelConfig {
 }
 
 export interface SystemStatus {
+  sites: SiteInfo[];
   version: string;
   engine_versions: Record<string, string>;
   channels: {

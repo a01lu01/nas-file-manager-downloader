@@ -11,6 +11,8 @@ import {
 import type { ThemeMode } from '../../lib/theme.mjs';
 import { LANGUAGES, type Language, useI18n } from '../i18n';
 import type { SiteKey, TaskStatus } from '../types';
+import { useSites } from '../site-context';
+import { siteName } from '../utils/sites';
 
 export function LanguageSelect() {
   const { lang, setLang, t } = useI18n();
@@ -73,8 +75,8 @@ export function StatusBadge({ status }: { status: TaskStatus }) {
 }
 
 export function SiteBadge({ site }: { site: SiteKey }) {
-  const { t } = useI18n();
-  return <span className="tasks-mini-tag">{t(`site.${site}`)}</span>;
+  const sites = useSites();
+  return <span className="tasks-mini-tag">{siteName(sites, site)}</span>;
 }
 
 export function Empty({

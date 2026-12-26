@@ -2,7 +2,9 @@ import { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, KeyRound, RefreshCw } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { useI18n } from '../i18n';
-import type { MediaKind, OutputFormat, SiteKey } from '../types';
+import type { MediaKind, OutputFormat, SiteKey, TaskEntryInput } from '../types';
+import { useSites } from '../site-context';
+import { optionalCookie, siteName, visibleSites } from '../utils/sites';
 import { formatTimestamp } from '../utils/format';
 import {
   approvalChanged, editDraft, entryFor, matchDrafts, mergeReceipt, parseLinks, preflight,
@@ -31,8 +33,6 @@ const COMMON_TIMEZONES = [
   'Europe/London',
 ];
 
-const ALL_MEDIA: MediaKind[] = ['photo', 'animated_gif', 'video'];
-
 export function AddGalleryModal({
   open,
   onClose,
@@ -41,6 +41,9 @@ export function AddGalleryModal({
   onViewBatch,
 }: AddGalleryModalProps) {
   const { lang, t, tCode } = useI18n();
+  const sites = useSites();
+  const accountMedia = sites.find((s) => s.kinds.includes('account'))?.media ?? [];
+  const resolve = (entries: TaskEntryInput[]) => api.resolve(entries, sites);
   const [step, setStep] = useState<Step>('paste');
   const [rawText, setRawText] = useState('');
   const [drafts, setDrafts] = useState<DraftRow[]>([]);
@@ -58,11 +61,7 @@ export function AddGalleryModal({
   const [bulkAccountStart, setBulkAccountStart] = useState('');
   const [bulkAccountEnd, setBulkAccountEnd] = useState('');
   const [bulkAccountTz, setBulkAccountTz] = useState('Asia/Shanghai');
-  const [bulkAccountMedia, setBulkAccountMedia] = useState<MediaKind[]>([
-    'photo',
-    'animated_gif',
-    'video',
-  ]);
+  const [bulkAccountMedia, setBulkAccountMedia] = useState<MediaKind[]>([]);
 
   const lines = useMemo(() => parseLinks(rawText), [rawText]);
 
@@ -77,7 +76,7 @@ export function AddGalleryModal({
     setBulkAccountStart('');
     setBulkAccountEnd('');
     setBulkAccountTz('Asia/Shanghai');
-    setBulkAccountMedia(ALL_MEDIA);
+    setBulkAccountMedia([]);
     setError(null);
   };
 
@@ -102,9 +101,10 @@ export function AddGalleryModal({
       const settings = await api.getSettings();
       const { default_target_subdir: defaultTargetSubdir, output_format: defaultOutputFormat } = settings;
       const checked = await preflight(
-        matchDrafts(lines, drafts), api.resolve, defaultTargetSubdir, defaultOutputFormat
+        matchDrafts(lines, drafts), resolve, defaultTargetSubdir, defaultOutputFormat
       );
       setDrafts(checked);
+      setBulkAccountMedia(accountMedia);
       setBulkTarget(defaultTargetSubdir);
       setBulkFormat(defaultOutputFormat);
       setStep('review');
@@ -119,7 +119,7 @@ export function AddGalleryModal({
     setBusy(true);
     setError(null);
     try {
-      setDrafts(await preflight(drafts, api.resolve));
+      setDrafts(await preflight(drafts, resolve));
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
@@ -144,9 +144,10 @@ export function AddGalleryModal({
   };
 
   const setSiteAuth = (site: SiteKey, useCookie: boolean) => {
+    const definition = sites.find((s) => s.key === site);
     setDrafts((prev) =>
       prev.map((r) => {
-        if (r.site !== site || r.kind === 'account' || r.resolved.error) {
+        if (r.site !== site || !optionalCookie(definition, r.kind)) {
           return r;
         }
         return editDraft(r, { auth: useCookie ? 'cookie' : 'public' }, true);
@@ -194,15 +195,12 @@ export function AddGalleryModal({
     return { total: drafts.length, ready, waiting, paused, invalid };
   }, [drafts]);
 
-  const nonAccountSites = useMemo(() => {
-    const sites = new Set<SiteKey>();
-    for (const r of drafts) {
-      if (!r.resolved.error && r.site && r.kind !== 'account') {
-        sites.add(r.site);
-      }
-    }
-    return Array.from(sites);
-  }, [drafts]);
+  const authOptions = sites.flatMap((site) => {
+    const rows = drafts.filter((r) =>
+      !r.resolved.error && r.site === site.key && optionalCookie(site, r.kind)
+    );
+    return rows.length ? [{ site: site.key, allCookie: rows.every((r) => r.auth === 'cookie') }] : [];
+  });
 
   const selectedAccountCount = useMemo(
     () => drafts.filter((r) => r.kind === 'account' && !r.resolved.error && r.selectedAccount).length,
@@ -222,7 +220,7 @@ export function AddGalleryModal({
     setBusy(true);
     setError(null);
     try {
-      const checked = unconfirmed ? drafts : await preflight(drafts, api.resolve);
+      const checked = unconfirmed ? drafts : await preflight(drafts, resolve);
       setDrafts(checked);
       if (approvalChanged(drafts, checked)) {
         setError(t('add.approvalChanged'));
@@ -364,7 +362,7 @@ export function AddGalleryModal({
               setRawText(e.target.value);
               if (error) setError(null);
             }}
-            placeholder={t('add.pastePlaceholder')}
+            placeholder={visibleSites(sites).flatMap((s) => s.examples).join('\n')}
             spellCheck={false}
           />
           <div className={lines.length > 100 ? 'task-error' : 'muted'}>
@@ -382,14 +380,10 @@ export function AddGalleryModal({
           </p>
 
           <div className="add-bulk-box">
-            {nonAccountSites.length > 0 ? (
+            {authOptions.length > 0 ? (
               <div className="add-check-group">
                 <span className="muted">{t('add.bulkSiteAuth')}</span>
-                {nonAccountSites.map((site) => {
-                  const rowsForSite = drafts.filter(
-                    (r) => !r.resolved.error && r.site === site && r.kind !== 'account'
-                  );
-                  const allCookie = rowsForSite.every((r) => r.auth === 'cookie');
+                {authOptions.map(({ site, allCookie }) => {
                   return (
                     <label key={site} className="add-check-label">
                       <input
@@ -397,7 +391,7 @@ export function AddGalleryModal({
                         checked={allCookie}
                         onChange={(e) => setSiteAuth(site, e.target.checked)}
                       />
-                      <span>{t(`site.${site}`)}</span>
+                      <span>{siteName(sites, site)}</span>
                     </label>
                   );
                 })}
@@ -485,7 +479,7 @@ export function AddGalleryModal({
                 <div className="add-bulk-row" style={{ justifyContent: 'space-between' }}>
                   <div className="add-check-group">
                     <span className="muted">{t('add.rowMedia')}</span>
-                    {ALL_MEDIA.map((m) => (
+                    {accountMedia.map((m) => (
                       <label key={m} className="add-check-label">
                         <input
                           type="checkbox"
@@ -521,6 +515,7 @@ export function AddGalleryModal({
               const isErr = !row.dirty && Boolean(row.resolved.error);
               const isWaiting = !row.dirty && !isErr && row.resolved.reason === 'credential_required';
               const isAccount = row.kind === 'account';
+              const site = sites.find((s) => s.key === row.site);
               const checkedAt = row.dirty ? null : row.resolved.last_success_until;
 
               return (
@@ -675,19 +670,21 @@ export function AddGalleryModal({
                       ) : null}
 
                       <div className="add-check-group">
-                        <label className="add-check-label">
-                          <input
-                            type="checkbox"
-                            checked={isAccount || row.auth === 'cookie'}
-                            disabled={isAccount}
-                            onChange={(e) =>
-                              updateRow(idx, { auth: e.target.checked ? 'cookie' : 'public' })
-                            }
-                          />
-                          <span>{t('add.rowUseCookie')}</span>
-                        </label>
+                        {site?.cookie_domains.length ? (
+                          <label className="add-check-label">
+                            <input
+                              type="checkbox"
+                              checked={row.auth === 'cookie'}
+                              disabled={!optionalCookie(site, row.kind)}
+                              onChange={(e) =>
+                                updateRow(idx, { auth: e.target.checked ? 'cookie' : 'public' })
+                              }
+                            />
+                            <span>{t('add.rowUseCookie')}</span>
+                          </label>
+                        ) : null}
                         {isAccount
-                          ? ALL_MEDIA.map((m) => (
+                          ? site?.media.map((m) => (
                               <label key={m} className="add-check-label">
                                 <input
                                   type="checkbox"

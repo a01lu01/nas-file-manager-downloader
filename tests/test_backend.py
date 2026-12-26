@@ -9,6 +9,7 @@ import time
 import unittest
 import zipfile
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -19,7 +20,7 @@ from fastapi.testclient import TestClient
 from gallery_dl.extractor.twitter import TwitterMediaExtractor
 from PIL import Image
 
-from server.app import credentials, engine, queue, scheduler, storage
+from server.app import credentials, engine, queue, scheduler, sites, storage
 from server.app.db import Store
 from server.app.main import create_app
 from server.app.models import Entry, Fault, bounds
@@ -143,6 +144,88 @@ class Backend(unittest.TestCase):
 
     def accounts(self):
         return self.api.get("/api/gallery/accounts").json()
+
+    def test_registry_controls_status_admission_routes_and_cookie_scopes(self):
+        fixture = replace(
+            sites.get("artstation"),
+            key="sample",
+            label="Sample",
+            input_hosts=("sample.example",),
+            recognize=lambda path: (
+                ("project", "https://sample.example/p", None) if path == "/p" else None
+            ),
+            examples=("https://sample.example/p",),
+            default_visible=False,
+            cookie_required=("project",),
+            transport=sites.Transport(
+                metadata=("sample.example",), cookies=("sample.example",), media=("cdn.example",)
+            ),
+        )
+        self.enterContext(
+            patch.object(sites, "REGISTRY", sites.registry(*sites.REGISTRY.values(), fixture))
+        )
+        info = self.api.get("/api/system/status").json()
+        self.assertEqual(info["version"], self.api.app.version)
+        self.assertEqual([s["key"] for s in info["sites"]], ["artstation", "x", "sample"])
+        self.assertEqual(
+            info["sites"][-1],
+            {
+                "key": "sample",
+                "label": "Sample",
+                "kinds": ["project", "album"],
+                "media": ["photo"],
+                "cookie_domains": ["sample.example"],
+                "cookie_required": ["project"],
+                "default_visible": False,
+                "examples": ["https://sample.example/p"],
+            },
+        )
+        preview = {"url": "https://sample.example/p?ignore=1"}
+        rows = self.api.post(
+            "/api/resolve",
+            json={
+                "items": [
+                    preview,
+                    {**preview, "auth": "public"},
+                    {**preview, "media": ["video"]},
+                ]
+            },
+        ).json()["results"]
+        self.assertEqual(rows[0]["reason"], "credential_required")
+        self.assertEqual([r["error"] for r in rows[1:]], ["cookie_required", "unsupported_media"])
+        target = "/api/cookies/import?site=sample"
+        raw = b".sample.example\tTRUE\t/\tTRUE\t0\tsession\tdemo"
+        self.assertEqual(
+            self.api.post(target, content=raw + b"\n" + JAR).json()["error"], "unrelated_domain"
+        )
+        self.assertEqual(self.api.get("/api/cookies").json(), [])
+        self.api.post(target, content=raw).raise_for_status()
+        self.api.post("/api/cookies/sample/check").raise_for_status()
+        tid = self.add("fixture", preview["url"])
+        task = self.api.get("/api/tasks?site=sample").json()["items"][0]
+        self.assertEqual((task["id"], task["site"], task["status"]), (tid, "sample", "pending"))
+        self.assertEqual(self.api.get("/api/cookies/sample/waiting").json()["ids"], [])
+        self.assertEqual(self.api.get("/api/tasks?site=unknown").status_code, 422)
+        self.assertEqual(self.api.post("/api/cookies/unknown/check").status_code, 422)
+        self.assertEqual(
+            self.api.post("/api/cookies/import?site=unknown", content=raw).status_code, 422
+        )
+
+    def test_public_only_site_cannot_receive_credentials(self):
+        public = replace(
+            sites.get("artstation"),
+            transport=sites.Transport(
+                metadata=("www.artstation.com",), media=("cdn.artstation.com",)
+            ),
+        )
+        self.enterContext(patch.object(sites, "REGISTRY", sites.registry(public)))
+        row = self.api.post("/api/resolve", json={"url": PROJECT, "auth": "cookie"}).json()[
+            "results"
+        ][0]
+        self.assertEqual(row["error"], "cookie_unsupported")
+        response = self.api.post("/api/cookies/import?site=artstation", content=JAR)
+        self.assertEqual(response.json()["error"], "cookie_unsupported")
+        self.assertEqual(self.api.get("/api/cookies").json(), [])
 
     def test_auth_csrf_throttle(self):
         self.assertEqual(
