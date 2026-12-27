@@ -1,28 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
-import {
-  CheckCircle2,
-  KeyRound,
-  Play,
-  RefreshCw,
-  ShieldAlert,
-  Trash2,
-  Upload,
-} from 'lucide-react';
+import { CheckCircle2, KeyRound, Play, ShieldAlert, Trash2, Upload } from 'lucide-react';
 import { api, ApiError, restoreWaiting, type WaitingSnapshot } from '../api/client';
 import { useLatestRequest } from '../utils/polling';
 import { ConfirmModal } from '../components/ConfirmModal';
-import { ErrorMessage, NoticeBanner } from '../components/Controls';
+import {
+  CardHeading,
+  Empty,
+  ErrorMessage,
+  NoticeBanner,
+  RefreshButton,
+} from '../components/Controls';
 import { Modal } from '../components/Modal';
 import { useI18n } from '../i18n';
 import type { SiteCredentialSummary, SiteKey } from '../types';
 import { formatBytes, formatTimestamp } from '../utils/format';
 import { useSites } from '../site-context';
-import {
-  extractSiteCookies,
-  type SiteCookieMatch,
-  siteName,
-  visibleSites,
-} from '../utils/sites';
+import { extractSiteCookies, type SiteCookieMatch, siteName, visibleSites } from '../utils/sites';
 
 interface CredentialsPageProps {
   galleryEnabled: boolean;
@@ -57,7 +50,9 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
 
   // Remove / Restore confirmation state
   const [removeTarget, setRemoveTarget] = useState<SiteCredentialSummary | null>(null);
-  const [restoreTarget, setRestoreTarget] = useState<(WaitingSnapshot & { site: SiteKey }) | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<(WaitingSnapshot & { site: SiteKey }) | null>(
+    null
+  );
 
   const fetchCookies = useLatestRequest(async (signal) => {
     setLoading(true);
@@ -279,144 +274,142 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
       <div className="page-heading">
         <h1>{t('cred.title')}</h1>
         <div className="page-heading-actions">
-          <button type="button" className="primary"
-            onClick={() => openUpload('')} disabled={!sites.length || loading || busy}>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => openUpload('')}
+            disabled={!sites.length || loading || busy}
+          >
             <Upload size={14} aria-hidden="true" />
             {t('cred.autoImport')}
           </button>
-          <button type="button" className="button"
-            onClick={() => void fetchCookies()} disabled={loading || busy}>
-            <RefreshCw size={14} className={loading ? 'spin' : undefined} aria-hidden="true" />
-            {t('common.refresh')}
-          </button>
+          <RefreshButton loading={loading} disabled={busy} onClick={() => void fetchCookies()} />
         </div>
       </div>
 
-      <p className="muted">{t('cred.desc')}</p>
+      <p className="page-description">{t('cred.desc')}</p>
 
       <ErrorMessage message={error} onDismiss={() => setError(null)} />
       <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
 
       <div className="cred-grid">
-        {cards.map(({ key: site }) => {
-          const info = bySite.get(site);
-          const statusEl = !info ? (
-            <span className="status">{t('cred.statusEmpty')}</span>
-          ) : info.invalid ? (
-            <span className="status status-failed">{t('cred.statusInvalid')}</span>
-          ) : info.last_verified ? (
-            <span className="status status-completed">{t('cred.statusVerified')}</span>
-          ) : (
-            <span className="status status-running">{t('cred.statusImported')}</span>
-          );
+        {loading && !items.length && <Empty loading title={t('common.loading')} />}
+        {!loading && !error && !cards.length && <Empty compact title={t('cred.empty')} />}
+        {(!loading || !!items.length) &&
+          cards.map(({ key: site }) => {
+            const info = bySite.get(site);
+            const statusEl = !info ? (
+              <span className="status">{t('cred.statusEmpty')}</span>
+            ) : info.invalid ? (
+              <span className="status status-failed">{t('cred.statusInvalid')}</span>
+            ) : info.last_verified ? (
+              <span className="status status-completed">{t('cred.statusVerified')}</span>
+            ) : (
+              <span className="status status-running">{t('cred.statusImported')}</span>
+            );
 
-          return (
-            <section key={site} className="cred-card">
-              <div className="cred-card-head">
-                <div className="cred-card-title">
-                  <KeyRound size={18} aria-hidden="true" />
-                  <h2>{siteName(sites, site)}</h2>
-                  {statusEl}
-                </div>
-                <div className="cred-actions">
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={busy || loading}
-                    onClick={() => openUpload(site)}
-                  >
-                    <Upload size={14} aria-hidden="true" />
-                    {info ? t('cred.replaceBtn') : t('cred.importBtn')}
-                  </button>
-                  {info ? (
-                    <>
-                      <button
-                        type="button"
-                        className="button"
-                        disabled={busy}
-                        onClick={() => void handleCheck(site)}
-                      >
-                        <CheckCircle2 size={14} aria-hidden="true" />
-                        {t('cred.checkBtn')}
-                      </button>
-                      <button
-                        type="button"
-                        className="button danger-text"
-                        disabled={busy}
-                        onClick={() => setRemoveTarget(info)}
-                      >
-                        <Trash2 size={14} aria-hidden="true" />
-                        {t('cred.removeBtn')}
-                      </button>
-                    </>
-                  ) : null}
-                </div>
-              </div>
-
-              {info ? (
-                <>
-                  <div className="cred-meta-grid">
-                    <div className="cred-meta-item">
-                      <span>{t('cred.entries')}</span>
-                      <strong>{info.entries}</strong>
-                    </div>
-                    <div className="cred-meta-item">
-                      <span>{t('cred.updatedAt')}</span>
-                      <strong>{formatTimestamp(info.updated, lang)}</strong>
-                    </div>
-                    <div className="cred-meta-item">
-                      <span>{t('cred.earliestExpiry')}</span>
-                      <strong>
-                        {info.earliest_expiry
-                          ? formatTimestamp(info.earliest_expiry, lang)
-                          : t('cred.sessionOnly')}
-                      </strong>
-                    </div>
-                    <div className="cred-meta-item">
-                      <span>{t('cred.lastVerified')}</span>
-                      <strong>
-                        {info.last_verified
-                          ? formatTimestamp(info.last_verified, lang)
-                          : t('cred.notVerifiedYet')}
-                      </strong>
-                    </div>
-                    <div className="cred-meta-item">
-                      <span>{t('cred.affectedTasks')}</span>
-                      <strong>{info.affected}</strong>
-                    </div>
-                    <div className="cred-meta-item">
-                      <span>{t('cred.waitingAuthTasks')}</span>
-                      <strong>{info.waiting_auth}</strong>
-                    </div>
+            return (
+              <section key={site} className="settings-card">
+                <CardHeading icon={KeyRound} title={siteName(sites, site)} badge={statusEl}>
+                  <div className="cred-actions">
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={busy || loading}
+                      onClick={() => openUpload(site)}
+                    >
+                      <Upload size={14} aria-hidden="true" />
+                      {info ? t('cred.replaceBtn') : t('cred.importBtn')}
+                    </button>
+                    {info ? (
+                      <>
+                        <button
+                          type="button"
+                          className="button"
+                          disabled={busy}
+                          onClick={() => void handleCheck(site)}
+                        >
+                          <CheckCircle2 size={14} aria-hidden="true" />
+                          {t('cred.checkBtn')}
+                        </button>
+                        <button
+                          type="button"
+                          className="button danger-text"
+                          disabled={busy}
+                          onClick={() => setRemoveTarget(info)}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                          {t('cred.removeBtn')}
+                        </button>
+                      </>
+                    ) : null}
                   </div>
+                </CardHeading>
 
-                  {info.waiting_auth > 0 && !info.invalid ? (
-                    <div className="dl-banner dl-banner-info">
-                      <div className="dl-banner-content">
-                        <ShieldAlert size={17} aria-hidden="true" />
-                        <span>
-                          {t('cred.restoreConfirmDesc', {
-                            site: siteName(sites, site),
-                            count: info.waiting_auth,
-                          })}
-                        </span>
+                {info ? (
+                  <div className="settings-card-body">
+                    <div className="cred-meta-grid">
+                      <div className="cred-meta-item">
+                        <span>{t('cred.entries')}</span>
+                        <strong>{info.entries}</strong>
                       </div>
-                      <button
-                        type="button"
-                        className="primary"
-                        disabled={busy || loading || !galleryEnabled}
-                        onClick={() => void prepareRestore(info)}
-                      >
-                        <Play size={14} aria-hidden="true" />
-                        {t('cred.restoreBtn', { count: info.waiting_auth })}
-                      </button>
+                      <div className="cred-meta-item">
+                        <span>{t('cred.updatedAt')}</span>
+                        <strong>{formatTimestamp(info.updated, lang)}</strong>
+                      </div>
+                      <div className="cred-meta-item">
+                        <span>{t('cred.earliestExpiry')}</span>
+                        <strong>
+                          {info.earliest_expiry
+                            ? formatTimestamp(info.earliest_expiry, lang)
+                            : t('cred.sessionOnly')}
+                        </strong>
+                      </div>
+                      <div className="cred-meta-item">
+                        <span>{t('cred.lastVerified')}</span>
+                        <strong>
+                          {info.last_verified
+                            ? formatTimestamp(info.last_verified, lang)
+                            : t('cred.notVerifiedYet')}
+                        </strong>
+                      </div>
+                      <div className="cred-meta-item">
+                        <span>{t('cred.affectedTasks')}</span>
+                        <strong>{info.affected}</strong>
+                      </div>
+                      <div className="cred-meta-item">
+                        <span>{t('cred.waitingAuthTasks')}</span>
+                        <strong>{info.waiting_auth}</strong>
+                      </div>
                     </div>
-                  ) : null}
-                </>
-              ) : null}
-            </section>
-          );
-        })}
+
+                    {info.waiting_auth > 0 && !info.invalid ? (
+                      <div className="dl-banner dl-banner-info">
+                        <div className="dl-banner-content">
+                          <ShieldAlert size={17} aria-hidden="true" />
+                          <span>
+                            {t('cred.restoreConfirmDesc', {
+                              site: siteName(sites, site),
+                              count: info.waiting_auth,
+                            })}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={busy || loading || !galleryEnabled}
+                          onClick={() => void prepareRestore(info)}
+                        >
+                          <Play size={14} aria-hidden="true" />
+                          {t('cred.restoreBtn', { count: info.waiting_auth })}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+            );
+          })}
       </div>
 
       <Modal
@@ -429,7 +422,8 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
               })
             : t('cred.autoImport')
         }
-        onClose={() => !busy && openUpload(null)}
+        busy={busy}
+        onClose={() => openUpload(null)}
         footer={
           <>
             <button
@@ -473,12 +467,10 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
         </p>
 
         {isSingleMode && singleExisting && singleExisting.affected > 0 ? (
-          <div className="dl-banner dl-banner-warn" style={{ marginBottom: 14 }}>
+          <div className="dl-banner dl-banner-warn">
             <div className="dl-banner-content">
               <ShieldAlert size={17} aria-hidden="true" />
-              <span>
-                {t('cred.uploadReplaceWarn', { count: singleExisting.affected })}
-              </span>
+              <span>{t('cred.uploadReplaceWarn', { count: singleExisting.affected })}</span>
             </div>
           </div>
         ) : null}
@@ -503,7 +495,8 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
             ref={fileInputRef}
             type="file"
             accept=".txt,.json,text/plain,application/json"
-            style={{ display: 'none' }}
+            hidden
+            aria-label={t('cred.uploadChooseFile')}
             onChange={(e) => {
               void selectFile(e.target.files?.[0] ?? null);
               e.target.value = '';
@@ -518,7 +511,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
             {t('cred.uploadChooseFile')}
           </button>
           {parsedImport ? (
-            <strong style={{ fontSize: 13 }}>
+            <strong className="cred-selected-file">
               {t('cred.uploadSelectedFile', {
                 name: parsedImport.sourceName,
                 size: formatBytes(parsedImport.sourceSize),
@@ -533,10 +526,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
               const existing = bySite.get(match.site);
               const checked = !match.oversized && parsedImport.selectedSites.includes(match.site);
               return (
-                <div
-                  key={match.site}
-                  className={`cred-split-item${checked ? ' is-selected' : ''}`}
-                >
+                <div key={match.site} className={`cred-split-item${checked ? ' is-selected' : ''}`}>
                   <label className="cred-split-left">
                     <input
                       type="checkbox"
@@ -544,7 +534,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
                       disabled={busy || match.oversized}
                       onChange={() => toggleSelectedSite(match.site)}
                     />
-                    <div className="cred-split-meta">
+                    <span className="cred-split-meta">
                       <strong>{siteName(sites, match.site)}</strong>
                       <span className="muted">
                         {t('cred.splitEntriesCount', { count: match.entries })} ·{' '}
@@ -555,7 +545,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
                           {tCode('site_cookie_too_large')}
                         </span>
                       ) : null}
-                    </div>
+                    </span>
                   </label>
                   <div className="cred-split-tags">
                     <span className={`status${existing ? ' status-cooling' : ' status-completed'}`}>
@@ -587,9 +577,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
             : ''
         }
         description={
-          removeTarget
-            ? t('cred.removeConfirmDesc', { count: removeTarget.affected })
-            : ''
+          removeTarget ? t('cred.removeConfirmDesc', { count: removeTarget.affected }) : ''
         }
         confirmLabel={t('cred.removeBtn')}
         danger
@@ -606,9 +594,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
             : ''
         }
         description={
-          restoreTarget
-            ? t('cred.restoreConfirmDesc', { count: restoreTarget.ids.length })
-            : ''
+          restoreTarget ? t('cred.restoreConfirmDesc', { count: restoreTarget.ids.length }) : ''
         }
         busy={busy}
         onConfirm={() => void handleRestoreWaiting()}

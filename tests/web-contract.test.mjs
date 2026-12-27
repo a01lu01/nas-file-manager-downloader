@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { emptyRange, rangeIssue, todayIn } from '../web/src/utils/dateRange.ts';
 import { api, restoreWaiting, saveSettings } from '../web/src/api/client.ts';
 import {
   accountRange, accountUpdates, approvalChanged, createDraft, editDraft, entryFor,
@@ -277,4 +278,44 @@ test('late responses are discarded and the last page is clamped after a deletion
   assert.equal(newer.aborted, true);
   assert.equal(boundedPage(3, 200, 100), 2);
   assert.equal(boundedPage(2, 0, 10), 1);
+});
+
+test('incomplete calendar rows stay local and keep their original index and request key', async () => {
+  const source = createDraft({ rawUrl: profile, row: 2 }, account, '', 'folder');
+  const incomplete = editDraft(source, { mode: 'range', start: '2025-02-07' });
+  assert.deepEqual(await preflight([incomplete], assert.fail), [incomplete]);
+  const [waiting, artwork] = await preflight([incomplete, { rawUrl: gallery, row: 4 }], async (entries) => {
+    assert.deepEqual(entries, [{ url: gallery }]);
+    return { results: [project] };
+  });
+  assert.equal(waiting.requestKey, source.requestKey);
+  assert.equal(waiting.mode, 'range');
+  assert.equal(waiting.row, 2);
+  assert.equal(ready(waiting), false);
+  assert.equal(artwork.row, 4);
+  assert.equal(ready(artwork), true);
+  const [checked] = await preflight([editDraft(waiting, { end: waiting.start })], async ([entry]) => {
+    assert.equal(entry.start, entry.end);
+    assert.equal(entry.mode, 'range');
+    assert.equal(entry.request_key, source.requestKey);
+    assert.equal('precision' in entry, false);
+    return { results: [account] };
+  });
+  assert.equal(ready(checked), true);
+});
+
+test('calendar bounds use the selected zone, inclusive days and exclusive minute endpoints', () => {
+  const instant = new Date('2026-01-01T01:00Z');
+  assert.equal(todayIn('America/Los_Angeles', instant), '2025-12-31');
+  assert.equal(todayIn('Asia/Shanghai', instant), '2026-01-01');
+  const today = '2025-12-31';
+  const day = { ...emptyRange(), start: today, end: today };
+  assert.equal(rangeIssue(emptyRange(), today), 'incomplete');
+  assert.equal(rangeIssue({ ...day, start: '' }, today), 'incomplete');
+  assert.equal(rangeIssue(day, today), null);
+  assert.equal(rangeIssue({ ...day, end: '2025-12-30' }, today), 'invalid');
+  assert.equal(rangeIssue({ ...day, end: '2026-01-01' }, today), 'future');
+  const minute = { ...day, precision: 'datetime-local', start: today + 'T09:00', end: today + 'T09:00' };
+  assert.equal(rangeIssue(minute, today), 'invalid');
+  assert.equal(rangeIssue({ ...minute, end: today + 'T09:01' }, today), null);
 });

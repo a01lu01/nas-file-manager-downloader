@@ -1,0 +1,223 @@
+/* NFM Server cards with the Media Worker equal-height layout. */
+.settings-grid, .cred-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: stretch;
+}
+.settings-full { grid-column: 1 / -1; }
+.settings-card { display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.settings-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid var(--divider);
+}
+
+.settings-card-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.settings-card-title > svg {
+  color: var(--brand-text);
+  margin-top: 2px;
+}
+
+.settings-card-title h2 {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.settings-card-desc {
+  margin-top: 4px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.settings-card-body {
+  padding: 16px 20px 20px;
+  flex: 1 1 auto;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  display: grid;
+  gap: 14px;
+}
+.settings-card-header:last-child { border-bottom: 0; }
+.cred-grid .settings-card-header { align-items: center; padding-block: 16px; }
+.cred-grid .settings-card-title { align-items: center; }
+.settings-card-title > div { min-width: 0; }
+.settings-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  align-items: start;
+  gap: 14px 18px;
+}
+@supports (grid-template-rows: subgrid) {
+  .settings-fields-grid > .settings-field {
+    grid-row: span 2;
+    grid-template-rows: subgrid;
+    align-self: stretch;
+  }
+  .settings-fields-grid > .settings-field:has(.muted) { grid-row: span 3; }
+}
+.settings-field .muted { font-weight: 400; }
+.settings-field legend { margin-bottom: 6px; }
+.settings-toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 13px 15px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--subtle);
+}
+.settings-toggle-meta { display: grid; gap: 3px; flex: 1 1 200px; min-width: 0; }
+.settings-toggle-meta strong { font-size: 13.5px; font-weight: 600; }
+.admin-option { display: inline-flex; align-items: center; gap: 10px; color: var(--secondary); font-size: 13px; cursor: pointer; }
+.admin-option:has(:disabled) { cursor: not-allowed; opacity: .65; }
+.settings-switch {
+  position: relative;
+  display: inline-flex;
+  width: 44px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.settings-switch input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: inherit;
+  width: 100%;
+  height: 100%;
+}
+
+.settings-switch-track {
+  pointer-events: none;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--switch-off);
+  transition: background-color 0.16s ease;
+  position: relative;
+}
+
+.settings-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(20, 26, 42, 0.25);
+  transition: transform 0.16s ease;
+}
+
+.settings-switch input:checked + .settings-switch-track {
+  background: var(--brand);
+}
+
+.settings-switch input:checked + .settings-switch-track::after {
+  transform: translateX(20px);
+}
+
+.settings-switch input:focus-visible + .settings-switch-track {
+  outline: 3px solid var(--brand);
+  outline-offset: 2px;
+}
+/* Two-position appearance control adapted from console/src/settings.tsx. */
+.settings-appearance-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
+  align-items: start;
+  gap: 12px;
+}
+.theme-segment {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  min-height: var(--control-height);
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--brand-soft);
+}
+.theme-segment label { display: grid; position: relative; cursor: pointer; }
+.theme-segment input { position: absolute; inset: 0; margin: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+.theme-segment span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.theme-segment input:checked + span { background: var(--surface); color: var(--brand-text); box-shadow: 0 1px 2px rgba(15, 23, 42, .12); }
+.theme-segment input:focus-visible + span { outline: 2px solid var(--brand); outline-offset: 1px; }
+.settings-save-bar {
+  position: sticky;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 18px;
+  border: 1px solid var(--info-line);
+  border-radius: 12px;
+  background: var(--save-bar);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--save-shadow);
+}
+
+.settings-save-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.settings-save-info { flex: 1 1 200px; }
+.settings-save-info:empty { display: none; }
+.settings-save-bar > button { margin-inline-start: auto; }
+.settings-grid :is(input, select, button) { scroll-margin-bottom: 112px; }
+@media (min-width: 1120px) {
+  .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .settings-card-header, .settings-card-body { padding: 14px 16px; }
+  .settings-fields-grid { grid-template-columns: minmax(0, 1fr); }
+  .settings-save-bar { padding: 10px 12px; }
+}
+@media (max-height: 520px) {
+  .settings-save-bar { position: static; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-switch-track, .settings-switch-track::after { transition: none; }
+}
+@media (forced-colors: active) {
+  .settings-switch-track { border: 1px solid ButtonText; }
+  .settings-switch-track::after { background: ButtonText; }
+  .settings-switch input:checked + .settings-switch-track, .theme-segment input:checked + span {
+    outline: 2px solid Highlight;
+  }
+}

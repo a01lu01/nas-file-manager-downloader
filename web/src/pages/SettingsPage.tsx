@@ -1,26 +1,23 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { Gauge, Info, RefreshCw, Save } from 'lucide-react';
+import { Download, Gauge, Info, Palette, Save, Settings2 } from 'lucide-react';
 import { formatExactSizeInput, parseSizeInput } from '../../lib/size-input.mjs';
 import type { ThemeMode } from '../../lib/theme.mjs';
 import { api, ApiError, saveSettings } from '../api/client';
 import { ConfirmModal } from '../components/ConfirmModal';
 import {
+  CardHeading,
   ErrorMessage,
   LanguageSelect,
   NoticeBanner,
   Switch,
-  ThemeToggle,
+  ThemeSelector,
+  RefreshButton,
 } from '../components/Controls';
 import { useLatestRequest } from '../utils/polling';
 import { useI18n } from '../i18n';
 import { visibleSites } from '../utils/sites';
 import type { OutputFormat, SettingsData, SystemStatus } from '../types';
-import {
-  bpsToInput,
-  formatLimitBps,
-  parseRateInput,
-  type RateUnit,
-} from '../utils/format';
+import { bpsToInput, formatLimitBps, parseRateInput, type RateUnit } from '../utils/format';
 
 interface SettingsPageProps {
   systemStatus: SystemStatus | null;
@@ -85,7 +82,8 @@ export function SettingsPage({
       applyFromData(cfg, rateUnit);
       setLoaded(true);
     } catch (err) {
-      if (!signal.aborted) setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+      if (!signal.aborted)
+        setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
     } finally {
       if (!signal.aborted) setLoading(false);
     }
@@ -248,243 +246,237 @@ export function SettingsPage({
     <div className="tasks-page">
       <div className="page-heading">
         <h1>{t('settings.title')}</h1>
-        <button
-          type="button"
-          className="button"
-          onClick={() => void loadSettings()}
-          disabled={loading || saving}
-        >
-          <RefreshCw size={14} className={loading ? 'spin' : undefined} aria-hidden="true" />
-          {t('common.refresh')}
-        </button>
+        <RefreshButton loading={loading} disabled={saving} onClick={() => void loadSettings()} />
       </div>
-
-      <ErrorMessage message={error} onDismiss={() => setError(null)} />
-      <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
 
       <form className="settings-grid" onSubmit={(e) => void handleSubmit(e)}>
         <section className="settings-card">
-          <div className="settings-card-head">
-            <h2>{t('settings.channelsTitle')}</h2>
-            <p className="muted">{t('settings.channelsDesc')}</p>
-          </div>
-
-          <div className="settings-toggle-row">
-            <div className="settings-toggle-meta">
-              <strong>{t('settings.galleryChannel')}</strong>
-              <span className="muted">
-                {visibleSites(systemStatus?.sites ?? []).map((site) =>
-                  site.label + ' (' + site.kinds.map((kind) => t(`kind.${kind}`)).join(' / ') + ')'
-                ).join(' · ')}
-              </span>
+          <CardHeading
+            icon={Download}
+            title={t('settings.channelsTitle')}
+            description={t('settings.channelsDesc')}
+          />
+          <div className="settings-card-body">
+            <div className="settings-toggle-row">
+              <div className="settings-toggle-meta">
+                <strong>{t('settings.galleryChannel')}</strong>
+                <span className="muted">
+                  {visibleSites(systemStatus?.sites ?? [])
+                    .map(
+                      (site) =>
+                        site.label +
+                        ' (' +
+                        site.kinds.map((kind) => t(`kind.${kind}`)).join(' / ') +
+                        ')'
+                    )
+                    .join(' · ')}
+                </span>
+              </div>
+              <Switch
+                checked={galleryEnabled}
+                onChange={setGalleryEnabled}
+                disabled={disabled}
+                label={t('settings.galleryChannel')}
+                statusLabel={galleryEnabled ? t('common.enabled') : t('common.disabled')}
+              />
             </div>
-            <Switch
-              checked={galleryEnabled}
-              onChange={setGalleryEnabled}
-              disabled={disabled}
-              label={t('settings.galleryChannel')}
-              statusLabel={galleryEnabled ? t('common.enabled') : t('common.disabled')}
-            />
-          </div>
 
-          <p className="muted">{t('settings.futureChannels')}</p>
+            <p className="muted">{t('settings.futureChannels')}</p>
+          </div>
         </section>
 
         <section className="settings-card">
-          <div className="settings-card-head">
-            <h2>{t('settings.bandwidthTitle')}</h2>
-            <p className="muted">{t('settings.bandwidthDesc')}</p>
-          </div>
+          <CardHeading
+            icon={Gauge}
+            title={t('settings.bandwidthTitle')}
+            description={t('settings.bandwidthDesc')}
+          />
+          <div className="settings-card-body">
+            <div className="settings-fields-grid">
+              <label className="settings-field">
+                <span>{t('settings.rateUnit')}</span>
+                <select
+                  value={rateUnit}
+                  onChange={(e) => handleRateUnitChange(e.target.value as RateUnit)}
+                  disabled={disabled}
+                >
+                  <option value="MB/s">MB/s</option>
+                  <option value="Mbps">Mbps</option>
+                  <option value="KB/s">KB/s</option>
+                </select>
+              </label>
 
-          <div className="settings-fields-grid">
-            <label className="settings-field">
-              <span>{t('settings.rateUnit')}</span>
-              <select
-                value={rateUnit}
-                onChange={(e) => handleRateUnitChange(e.target.value as RateUnit)}
-                disabled={disabled}
-              >
-                <option value="MB/s">MB/s</option>
-                <option value="Mbps">Mbps</option>
-                <option value="KB/s">KB/s</option>
-              </select>
-            </label>
+              <label className="settings-field">
+                <span>
+                  {t('settings.globalLimit')} ({rateUnit})
+                </span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={globalLimitInput}
+                  onChange={(e) => setGlobalLimitInput(e.target.value)}
+                  disabled={disabled}
+                />
+              </label>
 
-            <label className="settings-field">
-              <span>
-                {t('settings.globalLimit')} ({rateUnit})
-              </span>
-              <input
-                type="text"
-                inputMode="decimal"
-                value={globalLimitInput}
-                onChange={(e) => setGlobalLimitInput(e.target.value)}
-                disabled={disabled}
-              />
-            </label>
-
-            <label className="settings-field">
-              <span>
-                {t('settings.galleryLimit')} ({rateUnit})
-              </span>
-              <input
-                type="text"
-                inputMode="decimal"
-                value={galleryLimitInput}
-                onChange={(e) => setGalleryLimitInput(e.target.value)}
-                disabled={disabled}
-              />
-            </label>
-          </div>
-
-          {effectivePreview ? (
-            <div className="dl-banner dl-banner-info">
-              <div className="dl-banner-content">
-                <Gauge size={17} aria-hidden="true" />
-                <span>{t('settings.effectiveBanner', effectivePreview)}</span>
-              </div>
+              <label className="settings-field">
+                <span>
+                  {t('settings.galleryLimit')} ({rateUnit})
+                </span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={galleryLimitInput}
+                  onChange={(e) => setGalleryLimitInput(e.target.value)}
+                  disabled={disabled}
+                />
+              </label>
             </div>
-          ) : null}
+
+            {effectivePreview ? (
+              <div className="dl-banner dl-banner-info">
+                <div className="dl-banner-content">
+                  <Gauge size={17} aria-hidden="true" />
+                  <span>{t('settings.effectiveBanner', effectivePreview)}</span>
+                </div>
+              </div>
+            ) : null}
+          </div>
         </section>
 
         <section className="settings-card settings-full">
-          <div className="settings-card-head">
-            <h2>{t('settings.defaultsTitle')}</h2>
-          </div>
+          <CardHeading icon={Settings2} title={t('settings.defaultsTitle')} />
+          <div className="settings-card-body">
+            <div className="settings-fields-grid">
+              <label className="settings-field">
+                <span>{t('settings.defaultTarget')}</span>
+                <input
+                  type="text"
+                  value={defaultTarget}
+                  onChange={(e) => setDefaultTarget(e.target.value)}
+                  placeholder={t('settings.defaultTargetPlaceholder')}
+                  disabled={disabled}
+                />
+              </label>
 
-          <div className="settings-fields-grid">
-            <label className="settings-field">
-              <span>{t('settings.defaultTarget')}</span>
-              <input
-                type="text"
-                value={defaultTarget}
-                onChange={(e) => setDefaultTarget(e.target.value)}
-                placeholder={t('settings.defaultTargetPlaceholder')}
-                disabled={disabled}
-              />
-            </label>
+              <label className="settings-field">
+                <span>{t('settings.defaultFormat')}</span>
+                <select
+                  value={outputFormat}
+                  onChange={(e) => setOutputFormat(e.target.value as OutputFormat)}
+                  disabled={disabled}
+                >
+                  <option value="folder">{t('format.folder')}</option>
+                  <option value="cbz">{t('format.cbz')}</option>
+                  <option value="zip">{t('format.zip')}</option>
+                </select>
+              </label>
 
-            <label className="settings-field">
-              <span>{t('settings.defaultFormat')}</span>
-              <select
-                value={outputFormat}
-                onChange={(e) => setOutputFormat(e.target.value as OutputFormat)}
-                disabled={disabled}
-              >
-                <option value="folder">{t('format.folder')}</option>
-                <option value="cbz">{t('format.cbz')}</option>
-                <option value="zip">{t('format.zip')}</option>
-              </select>
-            </label>
+              <label className="settings-field">
+                <span>{t('settings.requestInterval')}</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={60000}
+                  step={1}
+                  value={requestIntervalMs}
+                  onChange={(e) => setRequestIntervalMs(e.target.value)}
+                  disabled={disabled}
+                />
+              </label>
 
-            <label className="settings-field">
-              <span>{t('settings.requestInterval')}</span>
-              <input
-                type="number"
-                min={0}
-                max={60000}
-                step={1}
-                value={requestIntervalMs}
-                onChange={(e) => setRequestIntervalMs(e.target.value)}
-                disabled={disabled}
-              />
-            </label>
+              <label className="settings-field">
+                <span>{t('settings.itemInterval')}</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={60000}
+                  step={1}
+                  value={itemIntervalMs}
+                  onChange={(e) => setItemIntervalMs(e.target.value)}
+                  disabled={disabled}
+                />
+              </label>
 
-            <label className="settings-field">
-              <span>{t('settings.itemInterval')}</span>
-              <input
-                type="number"
-                min={0}
-                max={60000}
-                step={1}
-                value={itemIntervalMs}
-                onChange={(e) => setItemIntervalMs(e.target.value)}
-                disabled={disabled}
-              />
-            </label>
+              <label className="settings-field">
+                <span>{t('settings.maxRetries')}</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10}
+                  value={maxRetries}
+                  onChange={(e) => setMaxRetries(e.target.value)}
+                  disabled={disabled}
+                />
+              </label>
 
-            <label className="settings-field">
-              <span>{t('settings.maxRetries')}</span>
-              <input
-                type="number"
-                min={0}
-                max={10}
-                value={maxRetries}
-                onChange={(e) => setMaxRetries(e.target.value)}
-                disabled={disabled}
-              />
-            </label>
+              <label className="settings-field">
+                <span>{t('settings.cooldownMinutes')}</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={cooldownMinutes}
+                  onChange={(e) => setCooldownMinutes(e.target.value)}
+                  disabled={disabled}
+                />
+              </label>
 
-            <label className="settings-field">
-              <span>{t('settings.cooldownMinutes')}</span>
-              <input
-                type="number"
-                min={1}
-                max={1440}
-                value={cooldownMinutes}
-                onChange={(e) => setCooldownMinutes(e.target.value)}
-                disabled={disabled}
-              />
-            </label>
-
-            <label className="settings-field">
-              <span>{t('settings.minFreeSpace')}</span>
-              <input
-                type="text"
-                value={minFreeInput}
-                onChange={(e) => setMinFreeInput(e.target.value)}
-                disabled={disabled}
-              />
-              <span className="muted">{t('settings.minFreeSpaceHint')}</span>
-            </label>
-          </div>
-        </section>
-
-        <section className="settings-card">
-          <div className="settings-card-head">
-            <h2>{t('settings.appearanceTitle')}</h2>
-            <p className="muted">{t('settings.appearanceDesc')}</p>
-          </div>
-
-          <div className="settings-appearance-list">
-            <div className="settings-toggle-row">
-              <div className="settings-toggle-meta">
-                <strong>{t('common.language')}</strong>
-              </div>
-              <LanguageSelect />
-            </div>
-            <div className="settings-toggle-row">
-              <div className="settings-toggle-meta">
-                <strong>{t('settings.themeLabel')}</strong>
-              </div>
-              <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+              <label className="settings-field">
+                <span>{t('settings.minFreeSpace')}</span>
+                <input
+                  type="text"
+                  value={minFreeInput}
+                  onChange={(e) => setMinFreeInput(e.target.value)}
+                  disabled={disabled}
+                />
+                <span className="muted">{t('settings.minFreeSpaceHint')}</span>
+              </label>
             </div>
           </div>
         </section>
 
         <section className="settings-card">
-          <div className="settings-card-head">
-            <h2>{t('settings.versionTitle')}</h2>
-          </div>
-          <div className="cred-meta-grid">
-            <div className="cred-meta-item">
-              <span>{t('settings.downloaderVersion')}</span>
-              <strong>{systemStatus ? 'v' + systemStatus.version : t('common.unknown')}</strong>
+          <CardHeading
+            icon={Palette}
+            title={t('settings.appearanceTitle')}
+            description={t('settings.appearanceDesc')}
+          />
+          <div className="settings-card-body">
+            <div className="settings-appearance-grid">
+              <label className="settings-field">
+                <span>{t('common.language')}</span>
+                <LanguageSelect />
+              </label>
+              <ThemeSelector theme={theme} onToggle={onToggleTheme} />
             </div>
-            <div className="cred-meta-item">
-              <span>{t('settings.engineVersion')}</span>
-              <strong>
-                {systemStatus?.engine_versions?.['gallery-dl'] ?? t('common.unknown')}
-              </strong>
-            </div>
           </div>
-          <div className="muted" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <Info size={14} aria-hidden="true" />
-            <span>{t('app.tagline')}</span>
+        </section>
+
+        <section className="settings-card">
+          <CardHeading icon={Info} title={t('settings.versionTitle')} />
+          <div className="settings-card-body">
+            <div className="cred-meta-grid">
+              <div className="cred-meta-item">
+                <span>{t('settings.downloaderVersion')}</span>
+                <strong>{systemStatus ? 'v' + systemStatus.version : t('common.unknown')}</strong>
+              </div>
+              <div className="cred-meta-item">
+                <span>{t('settings.engineVersion')}</span>
+                <strong>
+                  {systemStatus?.engine_versions?.['gallery-dl'] ?? t('common.unknown')}
+                </strong>
+              </div>
+            </div>
+            <p className="muted">{t('app.tagline')}</p>
           </div>
         </section>
 
         <div className="settings-save-bar settings-full">
+          <div className="settings-save-info">
+            <ErrorMessage message={error} onDismiss={() => setError(null)} />
+            <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
+          </div>
           <button type="submit" className="primary" disabled={disabled}>
             <Save size={15} aria-hidden="true" />
             <span>{saving ? t('common.saving') : t('common.save')}</span>
@@ -499,7 +491,8 @@ export function SettingsPage({
         danger
         busy={saving}
         onConfirm={() => {
-          if (pendingPayload && disableConfirmCount !== null) void commitSave(pendingPayload, disableConfirmCount);
+          if (pendingPayload && disableConfirmCount !== null)
+            void commitSave(pendingPayload, disableConfirmCount);
         }}
         onClose={() => {
           setDisableConfirmCount(null);

@@ -125,6 +125,11 @@ export function App() {
     [lang, setLang]
   );
 
+  useEffect(() => {
+    const title = authenticated ? i18nValue.t(`nav.${page}`) : i18nValue.t('login.title');
+    document.title = title + ' · ' + i18nValue.t('app.name');
+  }, [authenticated, i18nValue, page]);
+
   const clearWorkspace = useCallback(() => {
     setAuthenticated(false);
     setSystemStatus(null);
@@ -235,33 +240,37 @@ export function App() {
               <button
                 type="button"
                 className={page === 'queue' ? 'active' : undefined}
+                aria-current={page === 'queue' ? 'page' : undefined}
                 onClick={() => navigate('queue')}
               >
-                <Download size={17} aria-hidden="true" />
+                <Download size={19} aria-hidden="true" />
                 <span>{i18nValue.t('nav.queue')}</span>
               </button>
               <button
                 type="button"
                 className={page === 'history' ? 'active' : undefined}
+                aria-current={page === 'history' ? 'page' : undefined}
                 onClick={() => navigate('history')}
               >
-                <History size={17} aria-hidden="true" />
+                <History size={19} aria-hidden="true" />
                 <span>{i18nValue.t('nav.history')}</span>
               </button>
               <button
                 type="button"
                 className={page === 'credentials' ? 'active' : undefined}
+                aria-current={page === 'credentials' ? 'page' : undefined}
                 onClick={() => navigate('credentials')}
               >
-                <KeyRound size={17} aria-hidden="true" />
+                <KeyRound size={19} aria-hidden="true" />
                 <span>{i18nValue.t('nav.credentials')}</span>
               </button>
               <button
                 type="button"
                 className={page === 'settings' ? 'active' : undefined}
+                aria-current={page === 'settings' ? 'page' : undefined}
                 onClick={() => navigate('settings')}
               >
-                <Settings size={17} aria-hidden="true" />
+                <Settings size={19} aria-hidden="true" />
                 <span>{i18nValue.t('nav.settings')}</span>
               </button>
             </nav>
@@ -274,7 +283,7 @@ export function App() {
                   className="text-button"
                   onClick={() => void handleLogout()}
                 >
-                  <LogOut size={14} aria-hidden="true" />
+                  <LogOut size={17} aria-hidden="true" />
                   <span>{i18nValue.t('common.logout')}</span>
                 </button>
               </div>

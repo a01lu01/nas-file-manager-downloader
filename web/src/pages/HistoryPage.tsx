@@ -1,39 +1,25 @@
 import { useEffect, useMemo, useState } from 'react';
-import {
-  CalendarRange,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { CalendarRange, Play, RefreshCw, RotateCcw, Search, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { ConfirmModal } from '../components/ConfirmModal';
 import {
   Empty,
   ErrorMessage,
   NoticeBanner,
-  SiteBadge,
+  RefreshButton,
   StatusBadge,
 } from '../components/Controls';
+import { DateRangeFields, TimezoneField } from '../components/DateRangeFields';
+import { emptyRange, rangeIssue } from '../utils/dateRange';
 import { Modal } from '../components/Modal';
 import { useI18n } from '../i18n';
-import type {
-  AccountSource,
-  SiteKey,
-  TaskEntryInput,
-  TaskStatus,
-  TaskSummary,
-} from '../types';
-import {
-  formatShortTime,
-  formatTimestamp,
-  taskDisplayTitle,
-} from '../utils/format';
+import type { AccountSource, SiteKey, TaskEntryInput, TaskStatus, TaskSummary } from '../types';
+import { formatShortTime, formatTimestamp } from '../utils/format';
 import { useForegroundPolling, useLatestRequest } from '../utils/polling';
 import { accountRange, accountUpdates } from '../utils/gallery';
 import { boundedPage } from '../utils/requests';
+import { SaveTarget, TaskSource, TaskTable } from '../components/TaskCells';
+import { Tabs } from '../components/Tabs';
 import { TaskProgress } from '../components/TaskProgress';
 import { useSites } from '../site-context';
 import { visibleSites } from '../utils/sites';
@@ -56,16 +42,6 @@ const ALL_STATUSES: TaskStatus[] = [
   'completed',
   'failed',
   'cancelled',
-];
-
-const COMMON_TIMEZONES = [
-  'Asia/Shanghai',
-  'Asia/Hong_Kong',
-  'Asia/Tokyo',
-  'UTC',
-  'America/Los_Angeles',
-  'America/New_York',
-  'Europe/London',
 ];
 
 export function HistoryPage({
@@ -109,9 +85,7 @@ export function HistoryPage({
   const [stale, setStale] = useState(false);
   const [resetTarget, setResetTarget] = useState<AccountSource | null>(null);
   const [rangeTarget, setRangeTarget] = useState<AccountSource | null>(null);
-  const [rangeStart, setRangeStart] = useState('');
-  const [rangeEnd, setRangeEnd] = useState('');
-  const [rangeTz, setRangeTz] = useState('Asia/Shanghai');
+  const [range, setRange] = useState(emptyRange);
 
   useEffect(() => {
     if (initialBatchId) {
@@ -135,16 +109,19 @@ export function HistoryPage({
         const since = sinceDate ? new Date(sinceDate + 'T00:00:00') : null;
         const until = untilDate ? new Date(untilDate + 'T00:00:00') : null;
         if (until) until.setDate(until.getDate() + 1);
-        const resp = await api.listTasks({
-          keyword: keyword.trim() || undefined,
-          batch_id: batchId.trim() || undefined,
-          site: site || undefined,
-          status: status || undefined,
-          since: since ? since.getTime() / 1000 : undefined,
-          until: until ? until.getTime() / 1000 : undefined,
-          offset: (page - 1) * pageSize,
-          limit: pageSize,
-        }, signal);
+        const resp = await api.listTasks(
+          {
+            keyword: keyword.trim() || undefined,
+            batch_id: batchId.trim() || undefined,
+            site: site || undefined,
+            status: status || undefined,
+            since: since ? since.getTime() / 1000 : undefined,
+            until: until ? until.getTime() / 1000 : undefined,
+            offset: (page - 1) * pageSize,
+            limit: pageSize,
+          },
+          signal
+        );
         if (signal.aborted) return;
         setTasks(resp.items);
         setTotal(resp.total);
@@ -176,7 +153,8 @@ export function HistoryPage({
       const { results } = await api.batchAction('retry', retryIds);
       const failed = results.filter((r) => r.error);
       setNotice(t('queue.batchDone', { ok: results.length - failed.length, fail: failed.length }));
-      if (failed.length) setError(failed.map((r) => r.id.slice(0, 12) + ' · ' + tCode(r.error)).join(' / '));
+      if (failed.length)
+        setError(failed.map((r) => r.id.slice(0, 12) + ' · ' + tCode(r.error)).join(' / '));
       await refresh(true);
     } catch (err) {
       setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
@@ -260,14 +238,22 @@ export function HistoryPage({
         const handle = accounts.find((a) => a.id === id)?.handle;
         return ['@' + (handle ?? id) + ' (#' + id + ') · ' + tCode(row.error)];
       });
-      setNotice(t('accounts.updateSubmitted', { ok: results.length - failures.length, fail: failures.length }));
+      setNotice(
+        t('accounts.updateSubmitted', {
+          ok: results.length - failures.length,
+          fail: failures.length,
+        })
+      );
       if (failures.length) setError(failures.join(' / '));
       setUpdates(null);
       setSelectedAccounts(new Set());
       await refresh(true);
     } catch (err) {
-      setSubmissionError((err instanceof ApiError ? tCode(err.code) : tCode('network_error')) +
-        ' ' + t('common.unknownReceipt'));
+      setSubmissionError(
+        (err instanceof ApiError ? tCode(err.code) : tCode('network_error')) +
+          ' ' +
+          t('common.unknownReceipt')
+      );
     } finally {
       setBusy(false);
     }
@@ -281,17 +267,17 @@ export function HistoryPage({
 
   const handleRangeSubmit = async () => {
     if (!rangeTarget || busy) return;
-    if (!rangeStart.trim() || !rangeEnd.trim()) {
-      setSubmissionError(tCode('invalid_range'));
-      return;
-    }
-    const entry = rangeRequest ?? accountRange(rangeTarget.id, rangeStart, rangeEnd, rangeTz);
+    if (!rangeRequest && rangeIssue(range)) return;
+    const entry =
+      rangeRequest ?? accountRange(rangeTarget.id, range.start, range.end, range.timezone);
     setRangeRequest(entry);
     setBusy(true);
     setSubmissionError(null);
     setError(null);
     try {
-      const { results: [row] } = await api.submitTasks([entry]);
+      const {
+        results: [row],
+      } = await api.submitTasks([entry]);
       setRangeRequest(null);
       if (row.error) {
         setSubmissionError(tCode(row.error));
@@ -301,8 +287,11 @@ export function HistoryPage({
         await refresh(true);
       }
     } catch (err) {
-      setSubmissionError((err instanceof ApiError ? tCode(err.code) : tCode('network_error')) +
-        ' ' + t('common.unknownReceipt'));
+      setSubmissionError(
+        (err instanceof ApiError ? tCode(err.code) : tCode('network_error')) +
+          ' ' +
+          t('common.unknownReceipt')
+      );
     } finally {
       setBusy(false);
     }
@@ -351,174 +340,162 @@ export function HistoryPage({
     <div className="tasks-page">
       <div className="page-heading">
         <h1>{t('history.title')}</h1>
-        <button
-          type="button"
-          className="button"
-          onClick={() => void refresh()}
-          disabled={loading}
-        >
-          <RefreshCw size={14} className={loading ? 'spin' : undefined} aria-hidden="true" />
-          {t('common.refresh')}
-        </button>
+        <RefreshButton loading={loading} onClick={() => void refresh()} />
       </div>
 
-      {stale ? <p className="task-error" role="status">{t('common.stale')}</p> : null}
+      {stale ? (
+        <p className="task-error" role="status">
+          {t('common.stale')}
+        </p>
+      ) : null}
       <ErrorMessage message={error} onDismiss={() => setError(null)} />
       <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
 
-      <div className="tasks-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'tasks'}
-          className={`tasks-tab${tab === 'tasks' ? ' active' : ''}`}
-          onClick={() => setTab('tasks')}
-        >
-          {t('history.tabTasks')}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'accounts'}
-          className={`tasks-tab${tab === 'accounts' ? ' active' : ''}`}
-          onClick={() => setTab('accounts')}
-        >
-          {t('history.tabAccounts')}
-          {tab === 'accounts' && !loading && !stale ? (
-            <span className="tasks-tab-pill">{accounts.length}</span>
-          ) : null}
-        </button>
-      </div>
-
-      {tab === 'tasks' ? (
-        <section className="tasks-card">
-          <div className="tasks-toolbar">
-            <label className="tasks-filter-field is-search">
-              <span>{t('history.filterSearch')}</span>
-              <div className="tasks-search-box">
-                <Search size={14} aria-hidden="true" />
-                <input
-                  type="text"
-                  value={keyword}
-                  onChange={(e) => {
-                    setKeyword(e.target.value);
-                    setPage(1);
-                  }}
-                  placeholder={t('history.filterSearchPlaceholder')}
-                />
-                {keyword ? (
-                  <button
-                    type="button"
-                    className="icon-button tasks-search-clear"
-                    onClick={() => {
-                      setKeyword('');
+      <Tabs<HistoryTab>
+        label={t('history.title')}
+        value={tab}
+        onChange={setTab}
+        items={[
+          { id: 'tasks', label: t('history.tabTasks') },
+          {
+            id: 'accounts',
+            label: t('history.tabAccounts'),
+            count: tab === 'accounts' && !loading && !stale ? accounts.length : undefined,
+          },
+        ]}
+      >
+        {tab === 'tasks' ? (
+          <section className="tasks-card">
+            <div className="tasks-toolbar">
+              <div className="tasks-filter-field is-search">
+                <label htmlFor="task-search">{t('history.filterSearch')}</label>
+                <div className="tasks-search-box">
+                  <Search size={14} aria-hidden="true" />
+                  <input
+                    id="task-search"
+                    type="text"
+                    value={keyword}
+                    onChange={(e) => {
+                      setKeyword(e.target.value);
                       setPage(1);
                     }}
-                    aria-label={t('common.clearSelection')}
+                    placeholder={t('history.filterSearchPlaceholder')}
+                  />
+                  {keyword ? (
+                    <button
+                      type="button"
+                      className="icon-button tasks-search-clear"
+                      onClick={() => {
+                        setKeyword('');
+                        setPage(1);
+                      }}
+                      aria-label={t('common.clearSelection')}
+                    >
+                      <X size={13} />
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              <label className="tasks-filter-field">
+                <span>{t('history.filterBatch')}</span>
+                <input
+                  type="text"
+                  value={batchId}
+                  onChange={(e) => {
+                    setBatchId(e.target.value);
+                    setPage(1);
+                  }}
+                  placeholder={t('history.filterBatchPlaceholder')}
+                />
+              </label>
+
+              <label className="tasks-filter-field">
+                <span>{t('history.filterSite')}</span>
+                <select
+                  value={site}
+                  onChange={(e) => {
+                    setSite(e.target.value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="">{t('common.all')}</option>
+                  {visibleSites(sites, [site, ...tasks.map((task) => task.site)], siteCounts).map(
+                    ({ key, label }) => (
+                      <option key={key} value={key}>
+                        {label}
+                      </option>
+                    )
+                  )}
+                </select>
+              </label>
+
+              <label className="tasks-filter-field">
+                <span>{t('history.filterStatus')}</span>
+                <select
+                  value={status}
+                  onChange={(e) => {
+                    setStatus(e.target.value as TaskStatus | '');
+                    setPage(1);
+                  }}
+                >
+                  <option value="">{t('common.all')}</option>
+                  {ALL_STATUSES.map((st) => (
+                    <option key={st} value={st}>
+                      {t(`status.${st}`)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="tasks-filter-field is-date">
+                <span>{t('history.filterSince')}</span>
+                <input
+                  type="date"
+                  value={sinceDate}
+                  onChange={(e) => {
+                    setSinceDate(e.target.value);
+                    setPage(1);
+                  }}
+                />
+              </label>
+
+              <label className="tasks-filter-field is-date">
+                <span>{t('history.filterUntil')}</span>
+                <input
+                  type="date"
+                  value={untilDate}
+                  onChange={(e) => {
+                    setUntilDate(e.target.value);
+                    setPage(1);
+                  }}
+                />
+              </label>
+
+              <div className="tasks-toolbar-actions">
+                {failedIds.length > 0 ? (
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={busy || !galleryEnabled || stale}
+                    onClick={() => setRetryIds(failedIds)}
                   >
-                    <X size={13} />
+                    {t('history.retryPage', { count: failedIds.length })}
                   </button>
                 ) : null}
-              </div>
-            </label>
-
-            <label className="tasks-filter-field">
-              <span>{t('history.filterBatch')}</span>
-              <input
-                type="text"
-                value={batchId}
-                onChange={(e) => {
-                  setBatchId(e.target.value);
-                  setPage(1);
-                }}
-                placeholder={t('history.filterBatchPlaceholder')}
-                style={{
-                  height: 36,
-                  padding: '5px 9px',
-                  border: '1px solid var(--line)',
-                  borderRadius: 7,
-                  background: 'transparent',
-                  color: 'inherit',
-                }}
-              />
-            </label>
-
-            <label className="tasks-filter-field">
-              <span>{t('history.filterSite')}</span>
-              <select
-                value={site}
-                onChange={(e) => {
-                  setSite(e.target.value);
-                  setPage(1);
-                }}
-              >
-                <option value="">{t('common.all')}</option>
-                {visibleSites(sites, [site, ...tasks.map((task) => task.site)], siteCounts).map(({ key, label }) => (
-                  <option key={key} value={key}>{label}</option>
-                ))}
-              </select>
-            </label>
-
-            <label className="tasks-filter-field">
-              <span>{t('history.filterStatus')}</span>
-              <select
-                value={status}
-                onChange={(e) => {
-                  setStatus(e.target.value as TaskStatus | '');
-                  setPage(1);
-                }}
-              >
-                <option value="">{t('common.all')}</option>
-                {ALL_STATUSES.map((st) => (
-                  <option key={st} value={st}>
-                    {t(`status.${st}`)}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label className="tasks-filter-field is-date">
-              <span>{t('history.filterSince')}</span>
-              <input
-                type="date"
-                value={sinceDate}
-                onChange={(e) => {
-                  setSinceDate(e.target.value);
-                  setPage(1);
-                }}
-              />
-            </label>
-
-            <label className="tasks-filter-field is-date">
-              <span>{t('history.filterUntil')}</span>
-              <input
-                type="date"
-                value={untilDate}
-                onChange={(e) => {
-                  setUntilDate(e.target.value);
-                  setPage(1);
-                }}
-              />
-            </label>
-
-            <div className="tasks-toolbar-actions">
-              {failedIds.length > 0 ? (
-                <button type="button" className="button" disabled={busy || !galleryEnabled || stale}
-                  onClick={() => setRetryIds(failedIds)}>
-                  {t('history.retryPage', { count: failedIds.length })}
+                <button type="button" className="button" onClick={resetFilters}>
+                  {t('history.resetFilters')}
                 </button>
-              ) : null}
-              <button type="button" className="button" onClick={resetFilters}>
-                {t('history.resetFilters')}
-              </button>
+              </div>
             </div>
-          </div>
 
-          {tasks.length === 0 ? (
-            <Empty title={t('history.emptyTasks')} />
-          ) : (
-            <div className="tasks-table-wrap">
-              <table className="tasks-table">
+            {tasks.length === 0 ? (
+              <Empty
+                loading={loading}
+                title={t(loading ? 'common.loading' : 'history.emptyTasks')}
+              />
+            ) : (
+              <TaskTable label={t('history.tabTasks')}>
                 <thead>
                   <tr>
                     <th>{t('queue.colTarget')}</th>
@@ -526,7 +503,7 @@ export function HistoryPage({
                     <th>{t('queue.colProgress')}</th>
                     <th>{t('queue.colSave')}</th>
                     <th>{t('queue.colTime')}</th>
-                    <th className="tasks-col-center">{t('queue.colActions')}</th>
+                    <th className="tasks-actions-cell">{t('queue.colActions')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -541,22 +518,7 @@ export function HistoryPage({
                         className={task.status === 'failed' ? 'is-attention-row' : undefined}
                       >
                         <td data-label={t('queue.colTarget')}>
-                          <div className="tasks-path-cell">
-                            <div className="tasks-tag-row">
-                              <SiteBadge site={task.site} />
-                              <span className="tasks-mini-tag">{t(`kind.${task.kind}`)}</span>
-                              {task.kind === 'account' ? (
-                                <span className="tasks-mini-tag">{t(`mode.${task.mode}`)}</span>
-                              ) : null}
-                            </div>
-                            <div className="tasks-path-main">{taskDisplayTitle(task)}</div>
-                            <div className="tasks-path-sub">
-                              <code>{task.id.slice(0, 12)}</code>
-                            </div>
-                            {task.reason ? (
-                              <div className="tasks-row-error">{tCode(task.reason)}</div>
-                            ) : null}
-                          </div>
+                          <TaskSource task={task} history />
                         </td>
                         <td data-label={t('queue.colStatus')}>
                           <StatusBadge status={task.status} />
@@ -565,13 +527,10 @@ export function HistoryPage({
                           <TaskProgress task={task} />
                         </td>
                         <td data-label={t('queue.colSave')}>
-                          <div className="tasks-path-sub">
-                            <code>galleries/{task.target || ''}</code>
-                          </div>
-                          <span className="muted">{t(`format.${task.output}`)}</span>
+                          <SaveTarget task={task} />
                         </td>
                         <td data-label={t('queue.colTime')} className="tasks-time-cell">
-                          {formatShortTime(task.created, lang)}
+                          {formatShortTime(task.updated, lang)}
                         </td>
                         <td data-label={t('queue.colActions')} className="tasks-actions-cell">
                           <div className="dl-row-actions">
@@ -613,110 +572,113 @@ export function HistoryPage({
                     );
                   })}
                 </tbody>
-              </table>
-            </div>
-          )}
+              </TaskTable>
+            )}
 
-          <div className="tasks-pagination">
-            <div className="tasks-pagination-info">
-              {t('history.paginationInfo', { start: startIdx, end: endIdx, total })}
-            </div>
-            <div className="tasks-pagination-controls">
-              <label className="tasks-pagesize-label">
-                <span>{t('history.pageSize')}</span>
-                <select
-                  value={pageSize}
-                  onChange={(e) => {
-                    setPageSize(Number(e.target.value));
-                    setPage(1);
-                  }}
-                >
-                  <option value={10}>10</option>
-                  <option value={20}>20</option>
-                  <option value={50}>50</option>
-                </select>
-              </label>
-              <div className="tasks-page-buttons">
-                <button
-                  type="button"
-                  className="button"
-                  disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                >
-                  {t('history.prevPage')}
-                </button>
-                <span className="tasks-page-indicator">
-                  {page} / {totalPages}
-                </span>
-                <button
-                  type="button"
-                  className="button"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                >
-                  {t('history.nextPage')}
-                </button>
+            <div className="tasks-pagination">
+              <div className="tasks-pagination-info">
+                {t('history.paginationInfo', { start: startIdx, end: endIdx, total })}
+              </div>
+              <div className="tasks-pagination-controls">
+                <label className="tasks-pagesize-label">
+                  <span>{t('history.pageSize')}</span>
+                  <select
+                    value={pageSize}
+                    onChange={(e) => {
+                      setPageSize(Number(e.target.value));
+                      setPage(1);
+                    }}
+                  >
+                    <option value={10}>10</option>
+                    <option value={20}>20</option>
+                    <option value={50}>50</option>
+                  </select>
+                </label>
+                <div className="tasks-page-buttons">
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  >
+                    {t('history.prevPage')}
+                  </button>
+                  <span className="tasks-page-indicator">
+                    {page} / {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={page >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  >
+                    {t('history.nextPage')}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        </section>
-      ) : (
-        <section className="tasks-card">
-          {selectedAccounts.size > 0 ? (
-            <div className="dl-batch-bar">
-              <div className="dl-batch-bar-left">
-                <strong>{t('common.selectedCount', { count: selectedAccounts.size })}</strong>
-                <button
-                  type="button"
-                  className="text-button"
-                  onClick={() => setSelectedAccounts(new Set())}
-                >
-                  {t('common.clearSelection')}
-                </button>
+          </section>
+        ) : (
+          <section className="tasks-card">
+            {selectedAccounts.size > 0 ? (
+              <div className="dl-batch-bar">
+                <div className="dl-batch-bar-left">
+                  <strong>{t('common.selectedCount', { count: selectedAccounts.size })}</strong>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setSelectedAccounts(new Set())}
+                  >
+                    {t('common.clearSelection')}
+                  </button>
+                </div>
+                <div className="dl-batch-bar-actions">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy || !galleryEnabled || eligibleSelectedIds.length === 0}
+                    onClick={() => prepareUpdates(eligibleSelectedIds)}
+                  >
+                    <RefreshCw size={13} />
+                    {t('accounts.batchCheckUpdates', { count: eligibleSelectedIds.length })}
+                  </button>
+                </div>
               </div>
-              <div className="dl-batch-bar-actions">
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={busy || !galleryEnabled || eligibleSelectedIds.length === 0}
-                  onClick={() => prepareUpdates(eligibleSelectedIds)}
-                >
-                  <RefreshCw size={13} />
-                  {t('accounts.batchCheckUpdates', { count: eligibleSelectedIds.length })}
-                </button>
-              </div>
-            </div>
-          ) : null}
+            ) : null}
 
-          {loading && !accounts.length ? (
-            <p className="muted">{t('common.loading')}</p>
-          ) : accounts.length === 0 ? (
-            <Empty title={t('accounts.empty')} hint={t('accounts.emptyHint')} />
-          ) : (
-            <div className="tasks-table-wrap">
-              <table className="tasks-table">
+            {accounts.length === 0 ? (
+              <Empty
+                loading={loading}
+                title={t(loading ? 'common.loading' : 'accounts.empty')}
+                hint={loading ? undefined : t('accounts.emptyHint')}
+              />
+            ) : (
+              <TaskTable label={t('history.tabAccounts')}>
                 <thead>
                   <tr>
                     <th className="dl-checkbox-cell">
-                      <input
-                        type="checkbox"
-                        checked={accounts.length > 0 && selectedAccounts.size === accounts.length}
-                        onChange={() =>
-                          setSelectedAccounts((prev) =>
-                            prev.size === accounts.length
-                              ? new Set()
-                              : new Set(accounts.map((a) => a.id))
-                          )
-                        }
-                        aria-label={t('common.selectAll')}
-                      />
+                      <label className="tasks-select-all">
+                        <input
+                          type="checkbox"
+                          checked={accounts.length > 0 && selectedAccounts.size === accounts.length}
+                          onChange={() =>
+                            setSelectedAccounts((prev) =>
+                              prev.size === accounts.length
+                                ? new Set()
+                                : new Set(accounts.map((a) => a.id))
+                            )
+                          }
+                          aria-label={t('common.selectAll')}
+                        />
+                        <span>{t('common.selectAll')}</span>
+                      </label>
                     </th>
                     <th>{t('accounts.colAccount')}</th>
                     <th>{t('accounts.colTarget')}</th>
                     <th>{t('accounts.colLastCheck')}</th>
                     <th>{t('accounts.colLatestCounts')}</th>
                     <th>{t('accounts.colUnfinished')}</th>
-                    <th className="tasks-col-center">{t('accounts.colActions')}</th>
+                    <th className="tasks-actions-cell">{t('accounts.colActions')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -744,10 +706,14 @@ export function HistoryPage({
                         </div>
                       </td>
                       <td data-label={t('accounts.colTarget')}>
-                        <div className="tasks-path-sub">
-                          <code>galleries/{acc.target || ''}</code>
-                        </div>
-                        <div className="tasks-tag-row" style={{ marginTop: 4 }}>
+                        <details className="tasks-account-path">
+                          <summary title={`galleries/${acc.target}`}>
+                            <code>galleries/{acc.target}</code>
+                            <span>{t('accounts.colTarget')}</span>
+                          </summary>
+                          <code>galleries/{acc.target}</code>
+                        </details>
+                        <div className="tasks-tag-row">
                           {acc.media.map((m) => (
                             <span key={m} className="tasks-mini-tag">
                               {t(`media.${m}`)}
@@ -801,8 +767,7 @@ export function HistoryPage({
                             onClick={() => {
                               setSubmissionError(null);
                               setRangeTarget(acc);
-                              setRangeStart('');
-                              setRangeEnd('');
+                              setRange(emptyRange(range.timezone));
                             }}
                           >
                             <CalendarRange size={13} />
@@ -824,17 +789,18 @@ export function HistoryPage({
                     </tr>
                   ))}
                 </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      )}
+              </TaskTable>
+            )}
+          </section>
+        )}
+      </Tabs>
 
       <ConfirmModal
         open={retryIds !== null}
         title={t('queue.batchRetry')}
         description={t('queue.batchConfirmDesc', {
-          count: retryIds?.length ?? 0, action: t('queue.actionRetry'),
+          count: retryIds?.length ?? 0,
+          action: t('queue.actionRetry'),
         })}
         busy={busy}
         onConfirm={() => void retryFailed()}
@@ -860,7 +826,10 @@ export function HistoryPage({
         description={t('accounts.updateConfirmDesc', { count: updates?.length ?? 0 })}
         busy={busy}
         onConfirm={() => void handleCheckUpdates()}
-        onClose={() => { setUpdates(null); setSubmissionError(null); }}
+        onClose={() => {
+          setUpdates(null);
+          setSubmissionError(null);
+        }}
       />
 
       <ConfirmModal
@@ -879,22 +848,18 @@ export function HistoryPage({
         open={rangeTarget !== null}
         title={t('accounts.rangeTitle', { handle: rangeTarget?.handle ?? '' })}
         description={t('accounts.rangeDesc')}
-        onClose={() => !busy && closeRange()}
+        busy={busy}
+        onClose={closeRange}
         footer={
           <>
-            <button
-              type="button"
-              className="button"
-              onClick={closeRange}
-              disabled={busy}
-            >
+            <button type="button" className="button" onClick={closeRange} disabled={busy}>
               {t('common.cancel')}
             </button>
             <button
               type="button"
               className="primary"
               onClick={() => void handleRangeSubmit()}
-              disabled={busy}
+              disabled={busy || (!rangeRequest && !!rangeIssue(range))}
             >
               {rangeRequest && !busy ? t('common.retrySubmission') : t('accounts.rangeSubmit')}
             </button>
@@ -902,42 +867,22 @@ export function HistoryPage({
         }
       >
         <ErrorMessage message={submissionError} />
-        <div className="settings-fields-grid" style={{ marginTop: 12 }}>
-          <label className="settings-field">
-            <span>{t('add.rowStart')}</span>
-            <input
-              type="text"
-              disabled={busy || !!rangeRequest}
-              value={rangeStart}
-              onChange={(e) => setRangeStart(e.target.value)}
-              placeholder="2026-08-01"
-            />
-          </label>
-          <label className="settings-field">
-            <span>{t('add.rowEnd')}</span>
-            <input
-              type="text"
-              disabled={busy || !!rangeRequest}
-              value={rangeEnd}
-              onChange={(e) => setRangeEnd(e.target.value)}
-              placeholder="2026-08-31"
-            />
-          </label>
-          <label className="settings-field">
-            <span>{t('add.rowTimezone')}</span>
-            <select disabled={busy || !!rangeRequest}
-              value={rangeTz} onChange={(e) => setRangeTz(e.target.value)}>
-              {COMMON_TIMEZONES.map((tz) => (
-                <option key={tz} value={tz}>
-                  {tz}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <p className="muted" style={{ marginTop: 10 }}>
-          {t('add.rangeHint')}
-        </p>
+        <fieldset className="range-backfill" disabled={busy || !!rangeRequest}>
+          <TimezoneField
+            value={range.timezone}
+            onChange={(timezone) => {
+              setSubmissionError(null);
+              setRange({ ...range, timezone });
+            }}
+          />
+          <DateRangeFields
+            range={range}
+            onChange={(patch) => {
+              setSubmissionError(null);
+              setRange({ ...range, ...patch });
+            }}
+          />
+        </fieldset>
       </Modal>
     </div>
   );

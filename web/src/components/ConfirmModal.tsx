@@ -31,7 +31,8 @@ export function ConfirmModal({
       open={open}
       title={title}
       description={description}
-      onClose={busy ? () => {} : onClose}
+      busy={busy}
+      onClose={onClose}
       footer={
         <>
           <button type="button" className="button" onClick={onClose} disabled={busy}>

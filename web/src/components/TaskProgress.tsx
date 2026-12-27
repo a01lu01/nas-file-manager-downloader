@@ -1,6 +1,6 @@
 import { useI18n } from '../i18n';
 import type { TaskSummary } from '../types';
-import { formatSpeedBytesPerSec, taskProgress } from '../utils/format';
+import { formatSpeedBytesPerSec, taskDisplayTitle, taskProgress } from '../utils/format';
 
 export function TaskProgress({ task, live = false }: { task: TaskSummary; live?: boolean }) {
   const { t } = useI18n();
@@ -8,6 +8,12 @@ export function TaskProgress({ task, live = false }: { task: TaskSummary; live?:
   const account = task.kind === 'account';
   const completed = task.status === 'completed';
   const running = task.status === 'running';
+  const processed = downloaded + existing;
+  const showBar =
+    pct !== null
+      ? !completed &&
+        (running || task.status === 'paused' || task.status === 'cooling_down' || processed > 0)
+      : live && running;
 
   let primaryText: string;
   let showExistingSuffix = existing > 0;
@@ -17,13 +23,13 @@ export function TaskProgress({ task, live = false }: { task: TaskSummary; live?:
     showExistingSuffix = false;
   } else if (expected !== null) {
     if (running && task.phase === 'packing') {
-      primaryText = t('queue.progressPacking', { downloaded, total: expected });
+      primaryText = t('queue.progressPacking', { downloaded: processed, total: expected });
     } else if (running && task.phase === 'publishing') {
-      primaryText = t('queue.progressPublishing', { downloaded, total: expected });
+      primaryText = t('queue.progressPublishing', { downloaded: processed, total: expected });
     } else if (completed) {
       primaryText = t('queue.progressCompleted', { saved });
     } else {
-      primaryText = t('queue.progressKnown', { downloaded, total: expected });
+      primaryText = t('queue.progressKnown', { downloaded: processed, total: expected });
     }
   } else if (account) {
     if (completed) {
@@ -47,41 +53,34 @@ export function TaskProgress({ task, live = false }: { task: TaskSummary; live?:
     primaryText = t('queue.progressDownloaded', { downloaded });
   }
 
+  const text =
+    primaryText +
+    (showExistingSuffix ? t('queue.progressExistingSuffix', { existing }) : '') +
+    (failed > 0 ? t('queue.progressFailedSuffix', { failed }) : '');
+
   return (
     <div className="dl-progress-cell">
-      <span className="dl-progress-text">
-        {primaryText}
-        {showExistingSuffix ? t('queue.progressExistingSuffix', { existing }) : null}
-        {failed > 0 ? t('queue.progressFailedSuffix', { failed }) : null}
-      </span>
-      {live && running ? (
-        <>
-          {pct !== null ? (
-            <div className="dl-progress-bar-row">
-              <div
-                className="dl-progress-track"
-                role="progressbar"
-                aria-valuenow={pct}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-label={t('status.running')}
-              >
-                <div className="dl-progress-fill" style={{ width: `${pct}%` }} />
-              </div>
-              <span className="dl-progress-pct">{pct}%</span>
-            </div>
-          ) : (
+      <span className="dl-progress-text">{text}</span>
+      {showBar && (
+        <div className="dl-progress-bar-row">
+          <div
+            className={pct === null ? 'dl-progress-track is-indeterminate' : 'dl-progress-track'}
+            role="progressbar"
+            aria-label={`${t('queue.colProgress')} · ${taskDisplayTitle(task)}`}
+            aria-valuenow={pct ?? undefined}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuetext={pct === null ? undefined : `${text} · ${pct}%`}
+          >
             <div
-              className="dl-progress-track is-indeterminate"
-              role="progressbar"
-              aria-label={t('status.running')}
-            >
-              <div className="dl-progress-fill" />
-            </div>
-          )}
-          <span className="muted">{formatSpeedBytesPerSec(task.speed)}</span>
-        </>
-      ) : null}
+              className="dl-progress-fill"
+              style={pct === null ? undefined : { width: `${pct}%` }}
+            />
+          </div>
+          {pct !== null && <span className="dl-progress-pct">{pct}%</span>}
+        </div>
+      )}
+      {live && running && <span className="muted">{formatSpeedBytesPerSec(task.speed)}</span>}
     </div>
   );
 }

@@ -8,10 +8,20 @@ import { debouncedRequest } from '../utils/requests';
 import { optionalCookie, siteName, visibleSites } from '../utils/sites';
 import { formatTimestamp } from '../utils/format';
 import {
-  approvalChanged, editDraft, entryFor, matchDrafts, mergeReceipt, parseLinks, preflight,
-  ready, type DraftRow,
+  approvalChanged,
+  draftRangeIssue,
+  editDraft,
+  entryFor,
+  matchDrafts,
+  mergeReceipt,
+  parseLinks,
+  preflight,
+  ready,
+  type DraftRow,
 } from '../utils/gallery';
 import { ErrorMessage, SiteBadge } from './Controls';
+import { emptyRange, rangeIssue } from '../utils/dateRange';
+import { DateRangeFields, TimezoneField } from './DateRangeFields';
 import { Modal } from './Modal';
 
 interface AddGalleryModalProps {
@@ -23,16 +33,6 @@ interface AddGalleryModalProps {
 }
 
 type Step = 'paste' | 'review' | 'receipt';
-
-const COMMON_TIMEZONES = [
-  'Asia/Shanghai',
-  'Asia/Hong_Kong',
-  'Asia/Tokyo',
-  'UTC',
-  'America/Los_Angeles',
-  'America/New_York',
-  'Europe/London',
-];
 
 export function AddGalleryModal({
   open,
@@ -61,9 +61,8 @@ export function AddGalleryModal({
   const [bulkTarget, setBulkTarget] = useState('');
   const [bulkFormat, setBulkFormat] = useState<OutputFormat>('folder');
   const [bulkAccountMode, setBulkAccountMode] = useState<'all' | 'range'>('all');
-  const [bulkAccountStart, setBulkAccountStart] = useState('');
-  const [bulkAccountEnd, setBulkAccountEnd] = useState('');
-  const [bulkAccountTz, setBulkAccountTz] = useState('Asia/Shanghai');
+  const [bulkRange, setBulkRange] = useState(emptyRange);
+  const [rangePendingApply, setRangePendingApply] = useState(false);
   const [bulkAccountMedia, setBulkAccountMedia] = useState<MediaKind[]>([]);
 
   const lines = useMemo(() => parseLinks(rawText), [rawText]);
@@ -82,9 +81,8 @@ export function AddGalleryModal({
     setUnconfirmed(false);
     setReceiptRows([]);
     setBulkAccountMode('all');
-    setBulkAccountStart('');
-    setBulkAccountEnd('');
-    setBulkAccountTz('Asia/Shanghai');
+    setBulkRange(emptyRange());
+    setRangePendingApply(false);
     setBulkAccountMedia([]);
     setError(null);
   };
@@ -108,9 +106,13 @@ export function AddGalleryModal({
     setBusy(true);
     try {
       const settings = await api.getSettings();
-      const { default_target_subdir: defaultTargetSubdir, output_format: defaultOutputFormat } = settings;
+      const { default_target_subdir: defaultTargetSubdir, output_format: defaultOutputFormat } =
+        settings;
       const checked = await preflight(
-        matchDrafts(lines, drafts), resolve, defaultTargetSubdir, defaultOutputFormat
+        matchDrafts(lines, drafts),
+        resolve,
+        defaultTargetSubdir,
+        defaultOutputFormat
       );
       setDrafts(checked);
       setBulkAccountMedia(accountMedia);
@@ -177,26 +179,34 @@ export function AddGalleryModal({
     markEdited();
     setDrafts((prev) =>
       prev.map((r) => {
-        return editDraft(r, {
-          targetSubdir: bulkTarget,
-          outputFormat: r.kind === 'account' ? 'folder' : bulkFormat,
-        }, true);
+        return editDraft(
+          r,
+          {
+            targetSubdir: bulkTarget,
+            outputFormat: r.kind === 'account' ? 'folder' : bulkFormat,
+          },
+          true
+        );
       })
     );
   };
 
   const applyBulkAccounts = () => {
+    if (bulkAccountMode === 'range' && rangeIssue(bulkRange)) return;
     markEdited();
+    setRangePendingApply(false);
     setDrafts((prev) =>
       prev.map((r) => {
         if (r.kind !== 'account' || !r.selectedAccount) return r;
-        return editDraft(r, {
-          mode: bulkAccountMode,
-          start: bulkAccountMode === 'range' ? bulkAccountStart : '',
-          end: bulkAccountMode === 'range' ? bulkAccountEnd : '',
-          timezone: bulkAccountTz,
-          media: [...bulkAccountMedia],
-        }, true);
+        return editDraft(
+          r,
+          {
+            mode: bulkAccountMode,
+            ...(bulkAccountMode === 'range' ? bulkRange : emptyRange(bulkRange.timezone)),
+            media: [...bulkAccountMedia],
+          },
+          true
+        );
       })
     );
   };
@@ -207,7 +217,7 @@ export function AddGalleryModal({
     let paused = 0;
     let invalid = 0;
     for (const r of drafts) {
-      if (r.resolved.error) invalid += 1;
+      if (draftRangeIssue(r) || r.resolved.error) invalid += 1;
       else if (r.resolved.reason === 'credential_required') waiting += 1;
       else if (r.resolved.status === 'paused') paused += 1;
       else ready += 1;
@@ -216,14 +226,17 @@ export function AddGalleryModal({
   }, [drafts]);
 
   const authOptions = sites.flatMap((site) => {
-    const rows = drafts.filter((r) =>
-      !r.resolved.error && r.site === site.key && optionalCookie(site, r.kind)
+    const rows = drafts.filter(
+      (r) => !r.resolved.error && r.site === site.key && optionalCookie(site, r.kind)
     );
-    return rows.length ? [{ site: site.key, allCookie: rows.every((r) => r.auth === 'cookie') }] : [];
+    return rows.length
+      ? [{ site: site.key, allCookie: rows.every((r) => r.auth === 'cookie') }]
+      : [];
   });
 
   const selectedAccountCount = useMemo(
-    () => drafts.filter((r) => r.kind === 'account' && !r.resolved.error && r.selectedAccount).length,
+    () =>
+      drafts.filter((r) => r.kind === 'account' && !r.resolved.error && r.selectedAccount).length,
     [drafts]
   );
 
@@ -232,8 +245,13 @@ export function AddGalleryModal({
     [drafts]
   );
 
-  const dirty = drafts.some((row) => row.dirty);
-  const submitCount = drafts.filter((r) => ready(r) || (r.dirty && r.kind)).length;
+  const dirty = drafts.some((row) => row.dirty && draftRangeIssue(row) !== 'incomplete');
+  const incompleteRows = drafts.filter(draftRangeIssue);
+  const pendingBulk = bulkAccountMode === 'range' && selectedAccountCount > 0 && rangePendingApply;
+  const rangeBlocked = !unconfirmed && (pendingBulk || incompleteRows.length > 0);
+  const submitCount = drafts.filter(
+    (r) => ready(r) || (r.dirty && r.kind && !draftRangeIssue(r))
+  ).length;
 
   // The queue polls for site metadata. Read the latest catalog without restarting
   // the debounce or overlapping a slow preflight on every poll.
@@ -258,7 +276,7 @@ export function AddGalleryModal({
   }, [autoCheck, open, step, dirty, unconfirmed, busy, error, drafts]);
 
   const submitAll = async () => {
-    if (submitCount === 0 || busy) return;
+    if (submitCount === 0 || busy || rangeBlocked) return;
     cancelAutoCheck();
     setBusy(true);
     setError(null);
@@ -309,6 +327,7 @@ export function AddGalleryModal({
       open={open}
       title={t('add.title')}
       wide
+      busy={busy}
       onClose={handleClose}
       footer={
         step === 'paste' ? (
@@ -344,16 +363,24 @@ export function AddGalleryModal({
               onClick={() => void runRecheck()}
               disabled={busy || unconfirmed}
             >
-              <RefreshCw size={14} className={busy || autoChecking ? 'spin' : undefined} aria-hidden="true" />
+              <RefreshCw
+                size={14}
+                className={busy || autoChecking ? 'spin' : undefined}
+                aria-hidden="true"
+              />
               {t('add.recheckBtn')}
             </button>
             <button
               type="button"
               className="primary"
               onClick={() => void submitAll()}
-              disabled={busy || submitCount === 0}
+              disabled={busy || rangeBlocked || submitCount === 0}
             >
-              {busy ? t('add.submitting') : unconfirmed ? t('common.retrySubmission') : t('add.submitBtn', { count: submitCount })}
+              {busy
+                ? t('add.submitting')
+                : unconfirmed
+                  ? t('common.retrySubmission')
+                  : t('add.submitBtn', { count: submitCount })}
             </button>
           </>
         ) : (
@@ -383,14 +410,23 @@ export function AddGalleryModal({
         )
       }
     >
-      <div className="add-steps" aria-hidden="true">
-        <span className={`add-step-pill${step === 'paste' ? ' is-active' : ''}`}>
+      <div className="add-steps">
+        <span
+          aria-current={step === 'paste' ? 'step' : undefined}
+          className={`add-step-pill${step === 'paste' ? ' is-active' : ''}`}
+        >
           {t('add.stepPaste')}
         </span>
-        <span className={`add-step-pill${step === 'review' ? ' is-active' : ''}`}>
+        <span
+          aria-current={step === 'review' ? 'step' : undefined}
+          className={`add-step-pill${step === 'review' ? ' is-active' : ''}`}
+        >
           {t('add.stepReview')}
         </span>
-        <span className={`add-step-pill${step === 'receipt' ? ' is-active' : ''}`}>
+        <span
+          aria-current={step === 'receipt' ? 'step' : undefined}
+          className={`add-step-pill${step === 'receipt' ? ' is-active' : ''}`}
+        >
           {t('add.stepReceipt')}
         </span>
       </div>
@@ -398,7 +434,7 @@ export function AddGalleryModal({
       <ErrorMessage message={error} onDismiss={() => setError(null)} />
 
       {step === 'paste' ? (
-        <div className="field" style={{ marginTop: 6 }}>
+        <div className="field add-paste">
           <label htmlFor="add-gallery-urls">{t('add.pasteLabel')}</label>
           <textarea
             id="add-gallery-urls"
@@ -409,27 +445,31 @@ export function AddGalleryModal({
               setRawText(e.target.value);
               if (error) setError(null);
             }}
-            placeholder={visibleSites(sites).flatMap((s) => s.examples).join('\n')}
+            placeholder={visibleSites(sites)
+              .flatMap((s) => s.examples)
+              .join('\n')}
             spellCheck={false}
           />
           <div className={lines.length > 100 ? 'task-error' : 'muted'}>
-            {lines.length > 100
-              ? t('add.overLimit')
-              : t('add.lineCount', { count: lines.length })}
+            {lines.length > 100 ? t('add.overLimit') : t('add.lineCount', { count: lines.length })}
           </div>
         </div>
       ) : null}
 
       {step === 'review' ? (
         <fieldset className="add-review" disabled={busy || unconfirmed}>
-          <p className="muted" style={{ marginBottom: 12 }}>
+          <p className="muted add-summary" role="status">
             {unconfirmed && !busy
               ? t('common.unknownReceipt')
-              : autoChecking || (dirty && !error)
-                ? t('add.checking')
-                : dirty
-                  ? t('add.recheckNeeded')
-                  : t('add.reviewSummary', reviewStats)}
+              : incompleteRows.length
+                ? t('add.completeRows', { rows: incompleteRows.map((row) => row.row).join(', ') })
+                : pendingBulk
+                  ? t('add.pendingBulk')
+                  : autoChecking || (dirty && !error)
+                    ? t('add.checking')
+                    : dirty
+                      ? t('add.recheckNeeded')
+                      : t('add.reviewSummary', reviewStats)}
           </p>
 
           <div className="add-bulk-box">
@@ -478,58 +518,40 @@ export function AddGalleryModal({
             </div>
 
             {hasAccountRows ? (
-              <div style={{ display: 'grid', gap: 10, paddingTop: 8, borderTop: '1px solid var(--line)' }}>
-                <strong style={{ fontSize: 12.5 }}>
-                  {t('add.bulkAccountTitle', { count: selectedAccountCount })}
-                </strong>
+              <div className="add-account-bulk">
+                <strong>{t('add.bulkAccountTitle', { count: selectedAccountCount })}</strong>
                 <div className="add-bulk-row">
                   <label className="add-inline-field">
                     <span>{t('add.rowMode')}</span>
                     <select
                       value={bulkAccountMode}
-                      onChange={(e) => setBulkAccountMode(e.target.value as 'all' | 'range')}
+                      onChange={(e) => {
+                        setBulkAccountMode(e.target.value as 'all' | 'range');
+                        setRangePendingApply(e.target.value === 'range');
+                      }}
                     >
                       <option value="all">{t('mode.all')}</option>
                       <option value="range">{t('mode.range')}</option>
                     </select>
                   </label>
-                  <label className="add-inline-field">
-                    <span>{t('add.rowTimezone')}</span>
-                    <select
-                      value={bulkAccountTz}
-                      onChange={(e) => setBulkAccountTz(e.target.value)}
-                    >
-                      {COMMON_TIMEZONES.map((tz) => (
-                        <option key={tz} value={tz}>
-                          {tz}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  {bulkAccountMode === 'range' ? (
-                    <>
-                      <label className="add-inline-field">
-                        <span>{t('add.rowStart')}</span>
-                        <input
-                          type="text"
-                          value={bulkAccountStart}
-                          onChange={(e) => setBulkAccountStart(e.target.value)}
-                          placeholder="2026-08-01"
-                        />
-                      </label>
-                      <label className="add-inline-field">
-                        <span>{t('add.rowEnd')}</span>
-                        <input
-                          type="text"
-                          value={bulkAccountEnd}
-                          onChange={(e) => setBulkAccountEnd(e.target.value)}
-                          placeholder="2026-08-31"
-                        />
-                      </label>
-                    </>
-                  ) : null}
+                  <TimezoneField
+                    value={bulkRange.timezone}
+                    onChange={(timezone) => {
+                      setBulkRange({ ...bulkRange, timezone });
+                      setRangePendingApply(true);
+                    }}
+                  />
                 </div>
-                <div className="add-bulk-row" style={{ justifyContent: 'space-between' }}>
+                {bulkAccountMode === 'range' && (
+                  <DateRangeFields
+                    range={bulkRange}
+                    onChange={(patch) => {
+                      setBulkRange({ ...bulkRange, ...patch });
+                      setRangePendingApply(true);
+                    }}
+                  />
+                )}
+                <div className="add-bulk-row">
                   <div className="add-check-group">
                     <span className="muted">{t('add.rowMedia')}</span>
                     {accountMedia.map((m) => (
@@ -554,7 +576,10 @@ export function AddGalleryModal({
                     type="button"
                     className="button"
                     onClick={applyBulkAccounts}
-                    disabled={selectedAccountCount === 0}
+                    disabled={
+                      selectedAccountCount === 0 ||
+                      (bulkAccountMode === 'range' && !!rangeIssue(bulkRange))
+                    }
                   >
                     {t('add.applyAccountBulk')}
                   </button>
@@ -565,8 +590,12 @@ export function AddGalleryModal({
 
           <div className="add-rows-list">
             {drafts.map((row, idx) => {
-              const isErr = !row.dirty && Boolean(row.resolved.error);
-              const isWaiting = !row.dirty && !isErr && row.resolved.reason === 'credential_required';
+              const issue = draftRangeIssue(row);
+              const isErr = issue
+                ? issue !== 'incomplete'
+                : !row.dirty && Boolean(row.resolved.error);
+              const isWaiting =
+                !row.dirty && !isErr && row.resolved.reason === 'credential_required';
               const isAccount = row.kind === 'account';
               const site = sites.find((s) => s.key === row.site);
               const checkedAt = row.dirty ? null : row.resolved.last_success_until;
@@ -585,9 +614,11 @@ export function AddGalleryModal({
                           onChange={(e) => {
                             const selectedAccount = e.target.checked;
                             markEdited();
-                            setDrafts((prev) => prev.map((item, i) =>
-                              i === idx ? { ...item, selectedAccount } : item
-                            ));
+                            setDrafts((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, selectedAccount } : item
+                              )
+                            );
                           }}
                           aria-label={t('add.rowNum', { row: row.row })}
                         />
@@ -597,7 +628,9 @@ export function AddGalleryModal({
                       {row.kind ? (
                         <span className="tasks-mini-tag">{t(`kind.${row.kind}`)}</span>
                       ) : null}
-                      {row.dirty ? (
+                      {issue === 'incomplete' ? (
+                        <span className="status">{t('add.unchecked')}</span>
+                      ) : row.dirty && !issue ? (
                         <span className="status">
                           {autoChecking || !error ? t('add.checkingShort') : t('add.unchecked')}
                         </span>
@@ -628,7 +661,7 @@ export function AddGalleryModal({
 
                   <div className="add-row-url">{row.rawUrl}</div>
 
-                  {isErr ? (
+                  {isErr && !issue ? (
                     <div className="tasks-row-error">{tCode(row.resolved.error)}</div>
                   ) : null}
                   {row.kind ? (
@@ -682,48 +715,17 @@ export function AddGalleryModal({
                                 <option value="range">{t('mode.range')}</option>
                               </select>
                             </label>
-                            <label className="add-inline-field">
-                              <span>{t('add.rowTimezone')}</span>
-                              <select
-                                value={row.timezone}
-                                onChange={(e) => updateRow(idx, { timezone: e.target.value })}
-                              >
-                                {COMMON_TIMEZONES.map((tz) => (
-                                  <option key={tz} value={tz}>
-                                    {tz}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
+                            <TimezoneField
+                              value={row.timezone}
+                              onChange={(timezone) => updateRow(idx, { timezone })}
+                            />
                           </>
                         )}
                       </div>
 
-                      {isAccount && row.mode === 'range' ? (
-                        <div style={{ display: 'grid', gap: 6 }}>
-                          <div className="add-row-controls">
-                            <label className="add-inline-field">
-                              <span>{t('add.rowStart')}</span>
-                              <input
-                                type="text"
-                                value={row.start}
-                                onChange={(e) => updateRow(idx, { start: e.target.value })}
-                                placeholder="2026-08-01 / 2026-08-01T09:00"
-                              />
-                            </label>
-                            <label className="add-inline-field">
-                              <span>{t('add.rowEnd')}</span>
-                              <input
-                                type="text"
-                                value={row.end}
-                                onChange={(e) => updateRow(idx, { end: e.target.value })}
-                                placeholder="2026-08-31 / 2026-08-31T18:00"
-                              />
-                            </label>
-                          </div>
-                          <span className="muted">{t('add.rangeHint')}</span>
-                        </div>
-                      ) : null}
+                      {isAccount && row.mode === 'range' && (
+                        <DateRangeFields range={row} onChange={(patch) => updateRow(idx, patch)} />
+                      )}
 
                       <div className="add-check-group">
                         {site?.cookie_domains.length ? (
@@ -763,7 +765,7 @@ export function AddGalleryModal({
 
       {step === 'receipt' ? (
         <div>
-          <div className="dl-banner dl-banner-info" style={{ marginBottom: 14 }}>
+          <div className="dl-banner dl-banner-info add-summary" role="status">
             <div className="dl-banner-content">
               <CheckCircle2 size={18} aria-hidden="true" />
               <span>{t('add.receiptSummary', receiptStats)}</span>
@@ -791,16 +793,14 @@ export function AddGalleryModal({
                       ) : (
                         <span className="status status-completed">{t('add.receiptCreated')}</span>
                       )}
-                      {result.task_id ? (
-                        <code style={{ fontSize: 11.5 }}>{result.task_id.slice(0, 12)}</code>
-                      ) : null}
+                      {result.task_id ? <code>{result.task_id.slice(0, 12)}</code> : null}
                     </div>
                   </div>
                   <div className="add-row-url">{rawUrl}</div>
                   {isErr ? (
                     <div className="tasks-row-error">{tCode(result.error)}</div>
                   ) : result.reason ? (
-                    <div className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <div className="muted add-reason">
                       <AlertTriangle size={13} aria-hidden="true" />
                       {tCode(result.reason)}
                     </div>

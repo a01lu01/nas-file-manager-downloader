@@ -464,7 +464,7 @@ extension/
 
 ### 7.1 目录结构
 
-下列为多通道候选结构。首版文件布局以[技术架构](0.1.0-architecture.md)和[仓库目录](../README.md#目录)为准，部署时参考[单容器示例](../deploy/compose.example.yaml)。
+下列为多通道候选结构。首版文件布局以[技术架构](0.1.0-architecture.md)和[仓库目录](../../README.md#目录)为准，部署时参考[单容器示例](../../deploy/compose.example.yaml)。
 
 ```text
 nas-file-manager-downloader/

@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useRef } from 'react';
+import { type ReactNode, useId, useLayoutEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useI18n } from '../i18n';
 
@@ -7,6 +7,7 @@ interface ModalProps {
   title: string;
   description?: string;
   wide?: boolean;
+  busy?: boolean;
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
@@ -17,37 +18,34 @@ export function Modal({
   title,
   description,
   wide = false,
+  busy = false,
   onClose,
   children,
   footer,
 }: ModalProps) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
+  const descriptionId = useId();
 
-  useEffect(() => {
-    const el = dialogRef.current;
-    if (!el) return;
-    if (open) {
-      previousFocusRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      if (!el.open) {
-        el.showModal();
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
+    const trigger = document.activeElement;
+    dialog.showModal();
+    return () => {
+      // A task change also unmounts the keyed dialog without an open=false render.
+      dialog.close();
+      if (trigger instanceof HTMLElement && trigger.isConnected && !trigger.matches(':disabled')) {
+        trigger.focus({ preventScroll: true });
       }
-    } else if (el.open) {
-      el.close();
-    }
-  }, [open]);
-
-  useEffect(() => {
-    if (!open && previousFocusRef.current) {
-      const prev = previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (prev.isConnected) {
-        prev.focus();
+      // Deleting a task or completing a batch can remove its original button.
+      if (document.activeElement === document.body) {
+        document
+          .querySelector<HTMLElement>('.main-nav [aria-current="page"]')
+          ?.focus({ preventScroll: true });
       }
-    }
+    };
   }, [open]);
 
   if (!open) return null;
@@ -57,14 +55,17 @@ export function Modal({
       ref={dialogRef}
       className={wide ? 'modal-dialog modal-wide' : 'modal-dialog'}
       aria-labelledby={titleId}
-      onCancel={(e) => {
-        e.preventDefault();
-        onClose();
+      aria-describedby={description ? descriptionId : undefined}
+      aria-busy={busy}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
       }}
-      onClick={(e) => {
-        if (e.target === dialogRef.current) {
-          onClose();
-        }
+      onClick={(event) => {
+        if (busy || event.target !== event.currentTarget) return;
+        const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+        const { clientX: x, clientY: y } = event;
+        if (x < left || x > right || y < top || y > bottom) onClose();
       }}
     >
       <div className="modal-title">
@@ -73,14 +74,21 @@ export function Modal({
           type="button"
           className="icon-button"
           onClick={onClose}
+          disabled={busy}
           aria-label={t('common.close')}
         >
-          <X size={16} aria-hidden="true" />
+          <X size={19} aria-hidden="true" />
         </button>
       </div>
-      {description ? <p className="modal-description">{description}</p> : null}
-      <div className="modal-body">{children}</div>
-      {footer ? <div className="modal-actions">{footer}</div> : null}
+      <div className="modal-body">
+        {description && (
+          <p id={descriptionId} className="modal-description">
+            {description}
+          </p>
+        )}
+        {children}
+      </div>
+      {footer && <div className="modal-actions">{footer}</div>}
     </dialog>
   );
 }

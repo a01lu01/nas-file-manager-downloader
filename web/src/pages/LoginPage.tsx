@@ -1,5 +1,5 @@
 import { type FormEvent, useState } from 'react';
-import { ArrowRight, Loader2 } from 'lucide-react';
+import { ChevronRight, LoaderCircle, LockKeyhole } from 'lucide-react';
 import type { ThemeMode } from '../../lib/theme.mjs';
 import { api, ApiError } from '../api/client';
 import { Brand } from '../components/Brand';
@@ -13,12 +13,7 @@ interface LoginPageProps {
   onAuthenticated: () => void;
 }
 
-export function LoginPage({
-  version,
-  theme,
-  onToggleTheme,
-  onAuthenticated,
-}: LoginPageProps) {
+export function LoginPage({ version, theme, onToggleTheme, onAuthenticated }: LoginPageProps) {
   const { t, tCode } = useI18n();
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -45,7 +40,7 @@ export function LoginPage({
   };
 
   return (
-    <div className="login-page">
+    <main className="login-page">
       <form className="login-panel" onSubmit={(e) => void handleSubmit(e)}>
         <Brand version={version} />
         <h1>{t('login.title')}</h1>
@@ -67,16 +62,20 @@ export function LoginPage({
         </label>
 
         <button type="submit" className="primary sign-in" disabled={submitting}>
-          {submitting ? <Loader2 size={16} className="spin" aria-hidden="true" /> : null}
+          {submitting ? (
+            <LoaderCircle size={18} className="spin" aria-hidden="true" />
+          ) : (
+            <LockKeyhole size={17} aria-hidden="true" />
+          )}
           <span>{submitting ? t('login.submitting') : t('login.submit')}</span>
-          <ArrowRight size={16} aria-hidden="true" />
+          <ChevronRight size={17} aria-hidden="true" />
         </button>
       </form>
 
-      <div className="login-prefs">
+      <div className="login-language">
         <LanguageSelect />
         <ThemeToggle theme={theme} onToggle={onToggleTheme} />
       </div>
-    </div>
+    </main>
   );
 }

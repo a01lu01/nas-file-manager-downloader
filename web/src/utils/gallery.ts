@@ -1,9 +1,10 @@
 import type {
   AuthMode, MediaKind, OutputFormat, SiteKey, SubmitRowResult, TaskEntryInput, TaskKind,
 } from '../types';
+import { type DateRange, emptyRange, rangeIssue } from './dateRange.ts';
 import { generateRequestKey } from './format.ts';
 
-export interface DraftRow {
+export interface DraftRow extends DateRange {
   row: number;
   rawUrl: string;
   requestKey: string;
@@ -13,9 +14,6 @@ export interface DraftRow {
   dirty: boolean;
   auth: AuthMode;
   mode: 'all' | 'range';
-  start: string;
-  end: string;
-  timezone: string;
   media: MediaKind[];
   targetSubdir: string;
   outputFormat: OutputFormat;
@@ -56,9 +54,7 @@ export function createDraft(
     dirty: false,
     auth: result.auth ?? 'public',
     mode: 'all',
-    start: '',
-    end: '',
-    timezone: 'Asia/Shanghai',
+    ...emptyRange(),
     media: result.media ?? ['photo'],
     targetSubdir: result.target ?? defaultTarget,
     outputFormat: result.output ?? defaultFormat,
@@ -66,7 +62,7 @@ export function createDraft(
   };
 }
 
-type Options = Pick<DraftRow, 'auth' | 'mode' | 'start' | 'end' | 'timezone' | 'media' | 'targetSubdir' | 'outputFormat'>;
+type Options = Pick<DraftRow, 'auth' | 'mode' | keyof DateRange | 'media' | 'targetSubdir' | 'outputFormat'>;
 
 export function editDraft(row: DraftRow, patch: Partial<Options>, bulk = false): DraftRow {
   // A rejected duplicate must stay excluded when other rows change.
@@ -93,8 +89,12 @@ export function entryFor(row: DraftRow): TaskEntryInput {
   };
 }
 
+export function draftRangeIssue(row: DraftRow) {
+  return row.kind === 'account' && row.mode === 'range' ? rangeIssue(row) : null;
+}
+
 export function ready(row: DraftRow) {
-  return Boolean(row.kind && !row.dirty && !row.resolved.error && row.resolved.status);
+  return Boolean(row.kind && !row.dirty && !draftRangeIssue(row) && !row.resolved.error && row.resolved.status);
 }
 
 export async function preflight(
@@ -103,7 +103,10 @@ export async function preflight(
   defaultTarget = '',
   defaultFormat: OutputFormat = 'folder'
 ): Promise<DraftRow[]> {
-  const candidates = rows.filter((row) => !('resolved' in row) || row.dirty || ready(row));
+  // An incomplete range keeps its place and request key, but has no preflight result.
+  const candidates = rows.filter((row) =>
+    !('resolved' in row) || (row.dirty ? draftRangeIssue(row) !== 'incomplete' : ready(row))
+  );
   const entries = candidates.map((row) =>
     'resolved' in row ? entryFor(row) : { url: row.rawUrl }
   );
