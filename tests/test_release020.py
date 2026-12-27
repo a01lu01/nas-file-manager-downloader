@@ -873,3 +873,96 @@ class Acceptance(Fixture):
         self.assertEqual(self.info(quota)["reason"], "quota_exceeded")
         self.assertEqual(self.info(quota)["retries"], 0)
         self.assertIsNotNone(queue.claim(self.store, "files"))
+
+    def test_item_and_task_budgets_exhaust_without_multiplying(self):
+        tid = self.add()
+        source = base.Source(base.asset(1))
+        with patch.object(source, "open", side_effect=Fault("network")) as fetch:
+            for expected in ("cooling_down", "cooling_down", "cooling_down", "failed"):
+                execute(self.store, *queue.claim(self.store), source)
+                self.assertEqual(self.info(tid)["status"], expected)
+                self.clear_delay()
+        result = self.info(tid)
+        self.assertEqual(fetch.call_count, 7)
+        self.assertEqual(result["items"][0]["retries"], 3)
+        self.assertEqual(result["retries"], 3)
+        self.assertIsNone(queue.claim(self.store))
+
+    def test_metadata_and_item_intervals_are_independent(self):
+        self.configure(request_interval_ms=3000, item_interval_ms=1500)
+        self.add()
+        job = Job(self.store, *queue.claim(self.store))
+        clock = [100.0]
+        waits = []
+
+        def advance(n):
+            waits.append(n)
+            clock[0] += n
+
+        with (
+            patch("server.app.worker.time.monotonic", side_effect=lambda: clock[0]),
+            patch("server.app.worker.time.sleep", side_effect=advance),
+        ):
+            job.before_request()
+            job.before_request(media=True)
+            self.assertEqual(waits, [])
+            job.before_request()
+            job.run(base.Source(base.asset(1), base.asset(2, ordinal=2)))
+        self.assertEqual(waits, [3.0, 1.5])
+
+    def test_abnormal_child_exit_does_not_reset_neighbors(self):
+        self.enable()
+        self.add()
+        failed = self.file()
+        self.file("next")
+        gallery = queue.claim(self.store)
+        broken = queue.claim(self.store, "files")
+        sibling = queue.claim(self.store, "files")
+        with patch.object(scheduler, "child", side_effect=OSError):
+            asyncio.run(
+                scheduler.supervised_child(self.store, None, asyncio.Event(), broken, "files", None)
+            )
+        self.assertEqual(self.info(failed)["reason"], "engine_interrupted")
+        self.assertTrue(scheduler.active(self.store, *gallery))
+        self.assertTrue(scheduler.active(self.store, *sibling))
+        self.assertEqual(self.info(sibling[0])["retries"], 0)
+
+    def test_partial_206_is_accounted_but_never_committed(self):
+        self.enable()
+        tid = self.file()
+        r = binary(DATA[:5], **{"Content-Length": str(len(DATA))})
+        with patch.object(requests.adapters.HTTPAdapter, "send", return_value=r):
+            execute(self.store, *queue.claim(self.store, "files"))
+        self.clear_delay()
+        cut = binary(DATA[5:8], 206, **{"Content-Range": "bytes 5-16/17", "Content-Length": "12"})
+        with patch.object(requests.adapters.HTTPAdapter, "send", return_value=cut):
+            execute(self.store, *queue.claim(self.store, "files"))
+        result = self.info(tid)
+        self.assertEqual(
+            (result["received"], result["written_bytes"], result["checkpoint_bytes"]), (8, 5, 5)
+        )
+        scheduler.startup(self.store)
+        self.assertEqual(
+            (self.store.root / f".staging/{tid}/file/transfer-0").read_bytes(), DATA[:5]
+        )
+
+    def test_account_restart_reloads_stable_post_and_checks_identity(self):
+        self.cookie()
+        tid = self.add(url=base.PROFILE)
+        first = Job(self.store, *queue.claim(self.store))
+        item = base.asset(5)
+        with patch.object(first, "fetch", side_effect=Fault("network")), self.assertRaises(Fault):
+            first.run(base.Source(item))
+        scheduler.startup(self.store)
+        bad = base.replace(item, author="999")
+        execute(self.store, *queue.claim(self.store), base.Source(bad))
+        self.assertEqual(self.info(tid)["reason"], "source_changed")
+        self.assertFalse(self.info(tid)["paths"])
+        self.act(tid, "resume").raise_for_status()
+        fresh = base.replace(item, urls=("https://pbs.twimg.com/media/updated.jpg?signature=test",))
+        source = base.Source(fresh)
+        result = self.run_job(source)
+        self.assertEqual(source.opened, [item.key])
+        self.assertEqual(result["expected_items"], 1)
+        self.assertEqual(result["counts"], {"published": 1})
+        self.assertNotIn("signature", str(result))

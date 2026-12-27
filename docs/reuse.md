@@ -22,10 +22,18 @@ Media Worker 控制台直接引用 Server 的组件和样式。下载器将所�
 | 设置与授权卡片 | Server `web/src/{admin-ui.tsx,settings.css}` 的 `CardHeading`、`OptionSwitch`，Worker `worker/console/src/{settings.tsx,node.css}` 的等高卡片和分段主题选择。移植并适配 | [设置](../web/src/pages/SettingsPage.tsx)、[授权](../web/src/pages/CredentialsPage.tsx)、[设置样式](../web/styles/settings.css)。卡片标题用 h2。原生开关和明暗单选保留键盘行为。保存条跟随表单底部，短屏回到正常文档流。授权卡片为多操作和日期信息保留通栏 |
 | 日历、批量编辑与补查 | Server `web/src/{RecordFilters.tsx,Tasks.tsx}` 的原生日期控件。复用输入样式，下载器补充起止约束与分钟精度 | [日期控件](../web/src/components/DateRangeFields.tsx)、[日期规则](../web/src/utils/dateRange.ts)、[草稿预检](../web/src/utils/gallery.ts)、[添加](../web/src/components/AddGalleryModal.tsx)及记录页共用。按所选时区计算今天。整日含末日，分钟区间不含末时刻，切换精度清空起止以免改变范围。未填完整的行不发预检，保留行号并提示补齐 |
 | 详情、导入预览和确认 | Server `web/src/components.tsx` 的原生对话框、空状态与报错，Worker `worker/console/src/tasks.tsx` 的编号复制反馈。移植并补充关闭保护 | [弹窗](../web/src/components/Modal.tsx)、[确认](../web/src/components/ConfirmModal.tsx)、[详情](../web/src/components/TaskDetailModal.tsx)、[弹窗与导入样式](../web/src/styles/downloader.css)。提交中禁止误关，卸载时归还焦点，触发项消失时回到当前导航。复制失败提示手动复制。Cookie 仍在本机拆分，预览不展示值 |
-| 进度与状态 | Server `web/src/{admin-tables.css,theme.css}` 的语义胶囊，Worker `worker/console/src/{dashboard.tsx,tasks.tsx,node.css}` 的仪表轨道和可访问值为设计参考 | [进度](../web/src/components/TaskProgress.tsx)、[计数](../web/src/utils/format.ts)。已知总量用同一处理数计算文案和百分比，包含已核验的已有项。未知总量不设置当前值，减少动态效果时用静态斜纹。账号清点等待 2A |
+| 进度与状态 | Server `web/src/{admin-tables.css,theme.css}` 的语义胶囊，Worker `worker/console/src/{dashboard.tsx,tasks.tsx,node.css}` 的仪表轨道和可访问值为设计参考 | [进度](../web/src/components/TaskProgress.tsx)、[计数](../web/src/utils/format.ts)。已知总量用同一处理数计算文案和百分比，包含已核验的已有项。未知总量不设置当前值，减少动态效果时用静态斜纹。账号已接入先清点再下载。文件以写入字节和总量显示进度 |
 | 主题与可读性 | Server `web/src/{styles.css,theme.css}`、Worker `worker/console/src/node.css` 的色板和明暗状态。保留色系并调整文字对比度 | [基础变量](../web/styles/base.css)、[深色变量](../web/styles/dark.css)、[样式入口](../web/styles/index.css)。深色主按钮使用较深的紫底承载白字，强调色保留给开关、焦点与进度。主控件 38 px，筛选 36 px，行内按钮 32 px。容量、速率、时间和计数用等宽数字 |
 
+## 两通道管理页
+
+[文件添加](../web/src/components/AddFilesModal.tsx)沿用同一弹窗、表单和错误反馈，复用画廊的分行读取和请求键生成。输入链接只保存在本次弹窗内。文件详情仅展示来源主机、保存位置、摘要和续传状态。[任务单元格](../web/src/components/TaskCells.tsx)与[进度条](../web/src/components/TaskProgress.tsx)按通道区分数据。队列概览保持三个主操作，通道暂停与筛选单列一组。
+
 ## 检查记录
+
+`7324702` 的生产构建、41 项 Node 和 93 项 Python 测试通过。三语各 530 键。新增用例覆盖按通道展示添加入口、批量请求、未知文件大小、画廊清点和换源确认。五档宽度仍只做静态规则检查。补充后端恢复回归后，Python 测试增至 98 项。
+
+### 初次设计迁移 b3e1abf
 
 在 macOS、Node.js 24.14.0 和 Python 3.12.13 下按[本地检查](../README.md#本地检查)执行。类型检查、Vite 生产构建、36 项 Node 测试、71 项 Python 测试通过。三语各 464 个键，占位符一致。[静态渲染测试](../tests/web-design.test.mjs)覆盖页面和弹窗结构、标签与面板关联、日历边界、已知及未知进度。[请求测试](../tests/web-contract.test.mjs)覆盖不完整草稿、跨时区日期、同日和分钟边界。
 
