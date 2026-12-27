@@ -1,4 +1,4 @@
-import type { TaskCounts, TaskSummary } from '../types';
+import type { GallerySummary, TaskCounts, TaskSummary } from '../types';
 
 export type RateUnit = 'MB/s' | 'Mbps' | 'KB/s';
 
@@ -13,7 +13,9 @@ export function formatBytes(bytes: number | null | undefined): string {
     value /= 1024;
     idx += 1;
   }
-  return idx === 0 ? `${Math.round(value)} B` : `${value.toFixed(value >= 100 ? 1 : 2)} ${units[idx]}`;
+  return idx === 0
+    ? `${Math.round(value)} B`
+    : `${value.toFixed(value >= 100 ? 1 : 2)} ${units[idx]}`;
 }
 
 export function formatSpeedBytesPerSec(bpsBytes: number | null | undefined): string {
@@ -115,6 +117,7 @@ export function formatCountdown(targetUnixSec: number, nowSec: number): string {
 }
 
 export function taskDisplayTitle(task: TaskSummary): string {
+  if (task.channel === 'files') return task.filename || task.source_host;
   if (task.kind === 'account' && task.handle) {
     return `@${task.handle}`;
   }
@@ -146,14 +149,15 @@ export function summarizeCounts(counts: TaskCounts) {
   return { saved, verified, existing, failed, total };
 }
 
-export function taskProgress(task: Pick<TaskSummary, 'counts' | 'expected_items'>) {
+export function taskProgress(task: Pick<GallerySummary, 'counts' | 'expected_items'>) {
   const { saved, existing, verified, failed } = summarizeCounts(task.counts);
   const downloaded = saved + verified;
   const processed = downloaded + existing;
   const n = task.expected_items;
   const expected = n != null && Number.isSafeInteger(n) && n > 0 ? n : null;
   // Rounding to the nearest percent can show 100% while files are still missing.
-  const pct = expected === null ? null : Math.min(100, Math.max(0, Math.floor(100 * processed / expected)));
+  const pct =
+    expected === null ? null : Math.min(100, Math.max(0, Math.floor((100 * processed) / expected)));
   return { saved, existing, failed, downloaded, expected, pct };
 }
 

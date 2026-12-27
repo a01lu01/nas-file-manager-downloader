@@ -18,12 +18,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import Field
 
-from . import credentials, queue, scheduler, sites, storage, web
+from . import credentials, links, queue, scheduler, sites, storage, web
 from .db import Store, settings, task_row
 from .models import Fault, Model, Settings, digest, require
 from .sites import SiteKey
 
-VERSION = "0.1.2"
+VERSION = "0.2.0-dev"
 ENGINE_VERSION = version("gallery-dl")
 STATUSES = (*queue.ACTIVE, "paused", *queue.TERMINAL)
 SESSION = "nfm_session"
@@ -37,7 +37,7 @@ class Login(Model):
 
 
 class Control(Model):
-    scope: Literal["global", "gallery"]
+    scope: Literal["global", "gallery", "files"]
     paused: bool
 
 
@@ -67,6 +67,17 @@ def waiting_snapshot(db, site):
         )
     ]
     return {"ids": ids, "token": digest([site, cred["revision"], ids])}
+
+
+class RestartFile(Model):
+    confirm: bool
+    file_revision: int = Field(ge=0)
+    url: str | None = Field(None, max_length=8192)
+
+
+class UpdateSettings(Settings):
+    revision: int | None = Field(None, ge=0)
+    confirmations: dict[Literal["gallery", "files"], str] = Field(default_factory=dict)
 
 
 class Reset(Model):
@@ -107,17 +118,43 @@ def task_view(db, t):
             "received",
         )
     }
-    result.update(channel="gallery", engine="gallery-dl", media=json.loads(t["media"]))
+    result.update(channel=t["channel"], engine=t["engine"])
+    if t["channel"] == "files":
+        for name in (
+            "site",
+            "url",
+            "handle",
+            "mode",
+            "start",
+            "end",
+            "auth",
+            "account_id",
+            "output",
+            "pages",
+            "expected_items",
+        ):
+            result.pop(name)
+        result.update(links.view(db, t["id"]))
+    else:
+        result.update(
+            media=json.loads(t["media"]),
+            scan_complete=bool(t["scan_complete"]),
+            excluded=json.loads(t["excluded"]),
+        )
     result["counts"] = {
         r[0]: r[1]
         for r in db.execute(
-            "SELECT state,count(*) FROM task_items WHERE task=? GROUP BY state", (t["id"],)
+            "SELECT state,count(*) FROM task_items WHERE task=? GROUP BY state",
+            (t["id"],),
         )
     }
+    if t["channel"] == "gallery":
+        result["discovered_items"] = sum(result["counts"].values())
     result["paths"] = [
         r[0]
         for r in db.execute(
-            "SELECT path FROM publications WHERE task=? AND state='done' ORDER BY rowid", (t["id"],)
+            "SELECT path FROM publications WHERE task=? AND state='done' ORDER BY rowid",
+            (t["id"],),
         )
     ]
     return result
@@ -135,18 +172,32 @@ def system(db, store):
     ).fetchone()[0]
     channels = {}
     for key, c in cfg.channels.model_dump().items():
+        count, rate = db.execute(
+            "SELECT count(*),coalesce(sum(speed),0) FROM tasks WHERE channel=? AND status='running'",
+            (key,),
+        ).fetchone()
+        available = key in ("gallery", "files")
         channels[key] = {
             **c,
-            "available": key == "gallery",
-            "paused": bool(flags["gallery_pause"]) if key == "gallery" else False,
-            "effective_limit_bps": cfg.limit if key == "gallery" else 0,
-            "bytes_per_second": speed if key == "gallery" else 0,
+            "available": available,
+            "paused": bool(flags[key + "_pause"]) if available else False,
+            "effective_limit_bps": cfg.limit_for(key) if available else 0,
+            "bytes_per_second": rate,
+            "running": count,
+            "concurrency": cfg.channels.files.concurrency
+            if key == "files"
+            else int(key == "gallery"),
         }
     return {
         "version": VERSION,
-        "engine_versions": {"gallery-dl": ENGINE_VERSION},
+        "engine_versions": {
+            "gallery-dl": ENGINE_VERSION,
+            "http-stream": version("requests"),
+        },
         "sites": [site.metadata() for site in sites.REGISTRY.values()],
-        "site_counts": dict(db.execute("SELECT site,count(*) FROM tasks GROUP BY site")),
+        "site_counts": dict(
+            db.execute("SELECT site,count(*) FROM tasks WHERE channel='gallery' GROUP BY site")
+        ),
         "channels": channels,
         "paused": bool(flags["global_pause"]),
         "free_bytes": free,
@@ -190,7 +241,11 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
                 sessions.clear()
 
     app = FastAPI(
-        version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+        version=VERSION,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
 
     @app.middleware("http")
@@ -253,7 +308,13 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
         token = secrets.token_urlsafe(32)
         sessions[token] = now + TTL
         response.set_cookie(
-            SESSION, token, max_age=TTL, httponly=True, samesite="lax", secure=secure, path="/api"
+            SESSION,
+            token,
+            max_age=TTL,
+            httponly=True,
+            samesite="lax",
+            secure=secure,
+            path="/api",
         )
         return {"authenticated": True}
 
@@ -266,7 +327,15 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
     @app.get("/api/settings")
     def read_settings():
         with store.connection() as db:
-            return settings(db)
+            return {
+                **settings(db).model_dump(),
+                "revision": db.execute("SELECT revision FROM settings").fetchone()[0],
+            }
+
+    @app.get("/api/settings/channel-impact")
+    def channel_impact():
+        with store.connection() as db:
+            return queue.impact(db)
 
     @app.get("/api/settings/gallery-impact")
     def gallery_impact():
@@ -274,17 +343,53 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
             return {"count": queue.gallery_impact(db)}
 
     @app.put("/api/settings")
-    def write_settings(body: Settings, confirm_count: int | None = Query(None, ge=0)):
-        if body.default_target_subdir:
-            target = storage.safe(store, Path("galleries") / body.default_target_subdir)
-            require(not target.exists() or target.is_dir(), "invalid_directory")
+    def write_settings(body: UpdateSettings, confirm_count: int | None = Query(None, ge=0)):
         with store.connection(True) as db:
-            if not body.channels.gallery.enabled and settings(db).channels.gallery.enabled:
-                count = queue.gallery_impact(db)
-                require(count == (confirm_count or 0), "confirm_affected_tasks", 409)
-            db.execute("UPDATE settings SET config=?", (body.model_dump_json(),))
+            prev = settings(db)
+            snapshot = queue.impact(db)
+            modern = body.revision is not None
+            if modern:
+                require(body.revision == snapshot["revision"], "settings_changed", 409)
+            cfg = Settings.model_validate(body.model_dump(exclude={"revision", "confirmations"}))
+            supplied = body.channels.files.model_dump(exclude_unset=True)
+            # The old client serializes a disabled placeholder even though it cannot edit files.
+            if (
+                not modern
+                and not supplied.get("enabled")
+                and not supplied.keys() - {"enabled", "download_limit_bps"}
+            ):
+                supplied = {}
+            cfg.channels.files = prev.channels.files.model_copy(update=supplied)
+            for key, root, sub in (
+                ("gallery", "galleries", cfg.default_target_subdir),
+                ("files", "files", cfg.channels.files.default_target_subdir),
+            ):
+                if sub:
+                    target = storage.safe(store, Path(root) / sub)
+                    require(not target.exists() or target.is_dir(), "invalid_directory")
+                    if key == "files":
+                        for part in sub.split("/"):
+                            links.safe_name(part)
+                if getattr(prev.channels, key).enabled and not getattr(cfg.channels, key).enabled:
+                    info = snapshot["channels"][key]
+                    if not modern and key == "gallery":
+                        require(
+                            info["count"] == (confirm_count or 0),
+                            "confirm_affected_tasks",
+                            409,
+                        )
+                    else:
+                        require(
+                            modern and body.confirmations.get(key) == info["token"],
+                            "confirm_affected_tasks",
+                            409,
+                        )
+            db.execute(
+                "UPDATE settings SET config=?,revision=revision+1",
+                (cfg.model_dump_json(),),
+            )
             queue.sync_controls(db)
-            return body
+            return {**cfg.model_dump(), "revision": snapshot["revision"] + 1}
 
     @app.get("/api/system/status")
     def state():
@@ -313,8 +418,8 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
         site: SiteKey | None = None,
         status: str | None = None,
         keyword: str = "",
-        channel: Literal["gallery"] = "gallery",
-        engine: Literal["gallery-dl"] = "gallery-dl",
+        channel: Literal["gallery", "files", "all"] = "gallery",
+        engine: Literal["gallery-dl", "http-stream"] | None = None,
         since: float | None = None,
         until: float | None = None,
         offset: int = Query(0, ge=0),
@@ -328,12 +433,17 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
             clauses.append("status IN (" + ",".join("?" for _ in selected) + ")")
             params.extend(sorted(selected))
         for column, value in (
+            ("channel=?", channel if channel != "all" else None),
+            ("engine=?", engine),
             ("batch_id=?", batch_id),
             ("account_id=?", account_id),
             ("site=?", site),
             ("created>=?", since),
             ("created<?", until),
-            ("instr(lower(url),lower(?))>0", keyword),
+            (
+                "instr(lower(url || ' ' || coalesce((SELECT filename FROM file_transfers WHERE task=tasks.id),'')),lower(?))>0",
+                keyword,
+            ),
         ):
             if value is not None:
                 clauses.append(column)
@@ -342,7 +452,8 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
         with store.connection() as db:
             total = db.execute("SELECT count(*)" + sql, params).fetchone()[0]
             items = db.execute(
-                "SELECT *" + sql + " ORDER BY rowid DESC LIMIT ? OFFSET ?", (*params, limit, offset)
+                "SELECT *" + sql + " ORDER BY rowid DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
             )
             # Badges describe the whole queue, independent of the page and filters.
             counts = dict.fromkeys(STATUSES, 0)
@@ -350,6 +461,18 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
             return {
                 "total": total,
                 "status_counts": counts,
+                "channel_status_counts": {
+                    c: {
+                        **dict.fromkeys(STATUSES, 0),
+                        **dict(
+                            db.execute(
+                                "SELECT status,count(*) FROM tasks WHERE channel=? GROUP BY status",
+                                (c,),
+                            )
+                        ),
+                    }
+                    for c in ("gallery", "files")
+                },
                 "items": [task_view(db, t) for t in items],
             }
 
@@ -368,7 +491,11 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
             return result
 
     @app.get("/api/tasks/{tid}/logs")
-    def logs(tid: str, offset: int = Query(0, ge=0), tail: int | None = Query(None, ge=1, le=500)):
+    def logs(
+        tid: str,
+        offset: int = Query(0, ge=0),
+        tail: int | None = Query(None, ge=1, le=500),
+    ):
         with store.connection() as db:
             task_row(db, tid)
             order = "DESC" if tail else "ASC"
@@ -385,7 +512,9 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
     @app.post("/api/tasks/batch")
     def batch(body: Bulk):
         require(
-            body.confirm_count == len(set(body.ids)) == len(body.ids), "confirm_affected_tasks", 409
+            body.confirm_count == len(set(body.ids)) == len(body.ids),
+            "confirm_affected_tasks",
+            409,
         )
         results = []
         with store.connection(True) as db:
@@ -395,6 +524,10 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
                 except Fault as exc:
                     results.append({"id": tid, "error": exc.code})
         return {"results": results}
+
+    @app.post("/api/tasks/{tid}/restart-file")
+    def restart(tid: str, body: RestartFile):
+        return links.restart(store, tid, body)
 
     @app.post("/api/tasks/{tid}/{op}")
     def action(tid: str, op: Action):
@@ -416,11 +549,14 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
             staging = storage.safe(store, Path(".staging") / tid)
             if staging.exists():
                 shutil.rmtree(staging)
+            source = db.execute("SELECT source FROM file_transfers WHERE task=?", (tid,)).fetchone()
             db.execute("DELETE FROM tasks WHERE id=?", (tid,))
             db.execute(
                 "DELETE FROM batches WHERE id=? AND NOT EXISTS (SELECT 1 FROM tasks WHERE batch_id=?)",
                 (t["batch_id"], t["batch_id"]),
             )
+        if source and source[0]:
+            (store.sources / source[0]).unlink(missing_ok=True)
         return {"deleted": True}
 
     @app.get("/api/gallery/accounts")

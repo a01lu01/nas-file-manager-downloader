@@ -70,6 +70,9 @@ class Site:
     identity: Callable | None = None
     prepare_session: Callable | None = None
     # A live, managed extractor and a frozen item in, replacement URLs only out.
+    client_id_host: str | None = None
+    host_path: Callable | None = None
+    validate_media: Callable | None = None
     refresh_item: Callable[[object, extractors.MediaFile], tuple[str, ...]] | None = None
     required_tokens: tuple[tuple[str, tuple[str, ...]], ...] = ()
     csrf_cookie: str | None = None
@@ -100,7 +103,10 @@ def account_url(handle):
 
 
 def twitter_path(path):
-    match = re.fullmatch(r"/([A-Za-z0-9_]{1,15})(?:/media|/status/([0-9]{1,22}))?", path)
+    match = re.fullmatch(
+        r"/([A-Za-z0-9_]{1,15})(?:/media|/status/([0-9]{1,22})(?:/(?:photo|video)/[1-9][0-9]?)?)?",
+        path,
+    )
     if not match or match[1].lower() in (
         "home",
         "explore",
@@ -154,6 +160,7 @@ def registry(*definitions):
             or not kinds
             or len(kinds) != len(site.extractors)
             or not kinds.keys() <= {"project", "album", "post", "account"}
+            or (site.client_id_host and site.client_id_host not in site.transport.metadata)
             or not site.media
             or not set(site.media) <= {"photo", "animated_gif", "video"}
             or not set(site.cookie_required) <= kinds.keys()
@@ -201,7 +208,10 @@ REGISTRY = registry(
         extractors=(("post", "tweet"), ("account", "media")),
         extract=extractors.twitter,
         media=("photo", "animated_gif", "video"),
-        examples=("https://x.com/example/media", "https://x.com/example/status/1234567890"),
+        examples=(
+            "https://x.com/example/media",
+            "https://x.com/example/status/1234567890",
+        ),
         transport=Transport(
             metadata=("x.com", "api.x.com", "abs.twimg.com"),
             cookies=("x.com", "api.x.com"),
@@ -241,7 +251,8 @@ def historical_url(handle):
 def identify(value):
     value = (value or "").strip()
     require(
-        value.startswith("https://") and not re.search(r"[\s\\\x00-\x1f]", value), "unsupported_url"
+        value.startswith("https://") and not re.search(r"[\s\\\x00-\x1f]", value),
+        "unsupported_url",
     )
     try:
         url = urlsplit(value)
@@ -249,6 +260,8 @@ def identify(value):
         raise Fault("unsupported_url") from None
     for site in REGISTRY.values():
         if url.netloc.lower() in site.input_hosts:
+            if site.host_path and not site.host_path(url.netloc.lower(), url.path):
+                continue
             result = site.recognize(url.path.rstrip("/"))
             if result and result[0] in dict(site.extractors):
                 return site, *result

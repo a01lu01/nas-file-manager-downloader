@@ -165,3 +165,43 @@ body:has(dialog[open]) { overflow: hidden; }
 @media (prefers-reduced-motion: no-preference) {
   .cred-dropzone { transition: border-color .15s ease, background-color .15s ease; }
 }
+
+.dl-source-host {
+  display: block;
+  max-width: min(45vw, 180px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dl-channel-tools {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.dl-channel-tools .button {
+  font-variant-numeric: tabular-nums;
+  height: auto;
+  min-height: var(--control-height);
+  flex-wrap: wrap;
+}
+.dl-file-row {
+  min-inline-size: 0;
+  margin: 16px 0 0;
+  padding: 14px;
+  display: grid;
+  gap: 12px;
+  border-radius: var(--card-radius);
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.dl-file-row legend {
+  max-width: 100%;
+  color: var(--secondary);
+  padding-inline: 6px;
+}
+.dl-file-row .danger { justify-self: start; }
+.dl-file-row input { min-width: 0; }
+@media (max-width: 760px) {
+  .dl-channel-tools > * { flex: 1 1 145px; min-width: 0; }
+}

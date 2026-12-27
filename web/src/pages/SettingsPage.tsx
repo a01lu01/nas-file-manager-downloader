@@ -2,7 +2,7 @@ import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react
 import { Download, Gauge, Info, Palette, Save, Settings2 } from 'lucide-react';
 import { formatExactSizeInput, parseSizeInput } from '../../lib/size-input.mjs';
 import type { ThemeMode } from '../../lib/theme.mjs';
-import { api, ApiError, saveSettings } from '../api/client';
+import { api, ApiError } from '../api/client';
 import { ConfirmModal } from '../components/ConfirmModal';
 import {
   CardHeading,
@@ -39,7 +39,16 @@ export function SettingsPage({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const [initialEnabled, setInitialEnabled] = useState(false);
+  const [original, setOriginal] = useState<SettingsData | null>(null);
+  const [files, setFiles] = useState<SettingsData['channels']['files']>({
+    enabled: false,
+    concurrency: 2,
+    allow_http: false,
+    default_target_subdir: '',
+    download_limit_bps: 0,
+  });
+  const [fileLimit, setFileLimit] = useState('0');
+  const [impactText, setImpactText] = useState('');
   const [rateUnit, setRateUnit] = useState<RateUnit>('MB/s');
 
   // Form fields
@@ -59,7 +68,9 @@ export function SettingsPage({
   const [pendingPayload, setPendingPayload] = useState<SettingsData | null>(null);
 
   const applyFromData = useCallback((cfg: SettingsData, unit: RateUnit) => {
-    setInitialEnabled(cfg.channels.gallery.enabled);
+    setOriginal(cfg);
+    setFiles(cfg.channels.files);
+    setFileLimit(bpsToInput(cfg.channels.files.download_limit_bps, unit));
     setGalleryEnabled(cfg.channels.gallery.enabled);
     setGlobalLimitInput(bpsToInput(cfg.download_limit_bps, unit));
     setGalleryLimitInput(bpsToInput(cfg.channels.gallery.download_limit_bps, unit));
@@ -79,6 +90,8 @@ export function SettingsPage({
     try {
       const cfg = await api.getSettings(signal);
       if (signal.aborted) return;
+      if (!cfg.channels.files || cfg.revision === undefined)
+        throw new ApiError(0, 'invalid_response');
       applyFromData(cfg, rateUnit);
       setLoaded(true);
     } catch (err) {
@@ -96,11 +109,13 @@ export function SettingsPage({
   const handleRateUnitChange = (nextUnit: RateUnit) => {
     const g = parseRateInput(globalLimitInput, rateUnit);
     const ch = parseRateInput(galleryLimitInput, rateUnit);
-    if (!g.ok || !ch.ok) {
+    const f = parseRateInput(fileLimit, rateUnit);
+    if (!g.ok || !ch.ok || !f.ok) {
       setError(t('settings.validationRate'));
       return;
     }
     setRateUnit(nextUnit);
+    setFileLimit(bpsToInput(f.bps, nextUnit));
     setGlobalLimitInput(bpsToInput(g.bps, nextUnit));
     setGalleryLimitInput(bpsToInput(ch.bps, nextUnit));
   };
@@ -150,7 +165,8 @@ export function SettingsPage({
   const buildValidatedPayload = (): SettingsData | null => {
     const gRate = parseRateInput(globalLimitInput, rateUnit);
     const chRate = parseRateInput(galleryLimitInput, rateUnit);
-    if (!gRate.ok || !chRate.ok) {
+    const fRate = parseRateInput(fileLimit, rateUnit);
+    if (!gRate.ok || !chRate.ok || !fRate.ok) {
       setError(t('settings.validationRate'));
       return null;
     }
@@ -184,13 +200,18 @@ export function SettingsPage({
     }
 
     return {
+      revision: original?.revision,
       channels: {
         gallery: {
           enabled: galleryEnabled,
           download_limit_bps: chRate.bps,
         },
         video: { enabled: false, download_limit_bps: 0 },
-        files: { enabled: false, download_limit_bps: 0 },
+        files: {
+          ...files,
+          default_target_subdir: files.default_target_subdir.trim(),
+          download_limit_bps: fRate.bps,
+        },
         bt: { enabled: false, download_limit_bps: 0 },
       },
       download_limit_bps: gRate.bps,
@@ -210,13 +231,31 @@ export function SettingsPage({
     setError(null);
     setNotice(null);
     try {
-      const result = await saveSettings(payload, initialEnabled, confirmed);
-      if (result.confirmation !== undefined) {
-        setPendingPayload(payload);
-        setDisableConfirmCount(result.confirmation);
+      const closing = (['gallery', 'files'] as const).filter(
+        (k) => original?.channels[k].enabled && !payload.channels[k].enabled
+      );
+      if (closing.length && confirmed === undefined) {
+        const snapshot = await api.channelImpact();
+        if (snapshot.revision !== payload.revision) throw new ApiError(409, 'settings_changed');
+        const count = closing.reduce((sum, k) => sum + snapshot.channels[k].count, 0);
+        const confirmations = Object.fromEntries(
+          closing.map((k) => [k, snapshot.channels[k].token])
+        );
+        setImpactText(
+          closing
+            .map(
+              (k) =>
+                t(k === 'gallery' ? 'file.gallery' : 'file.files') +
+                ' · ' +
+                snapshot.channels[k].count
+            )
+            .join(' / ')
+        );
+        setPendingPayload({ ...payload, confirmations });
+        setDisableConfirmCount(count);
         return;
       }
-      const { saved } = result;
+      const saved = await api.putSettings(payload);
       applyFromData(saved, rateUnit);
       setNotice(t('settings.savedNotice'));
       const sys = await api.systemStatus().catch(() => null);
@@ -281,6 +320,19 @@ export function SettingsPage({
               />
             </div>
 
+            <div className="settings-toggle-row">
+              <div className="settings-toggle-meta">
+                <strong>{t('file.files')}</strong>
+                <span className="muted">{t('file.desc')}</span>
+              </div>
+              <Switch
+                checked={files.enabled}
+                onChange={(enabled) => setFiles({ ...files, enabled })}
+                disabled={disabled}
+                label={t('file.files')}
+                statusLabel={t(files.enabled ? 'common.enabled' : 'common.disabled')}
+              />
+            </div>
             <p className="muted">{t('settings.futureChannels')}</p>
           </div>
         </section>
@@ -472,6 +524,59 @@ export function SettingsPage({
           </div>
         </section>
 
+        <section className="settings-card settings-full">
+          <CardHeading icon={Download} title={t('file.files')} description={t('file.desc')} />
+          <div className="settings-card-body">
+            <div className="settings-fields-grid">
+              <label className="settings-field">
+                <span>
+                  {t('file.limit')} ({rateUnit})
+                </span>
+                <input
+                  value={fileLimit}
+                  disabled={disabled}
+                  onChange={(e) => setFileLimit(e.target.value)}
+                  inputMode="decimal"
+                />
+              </label>
+              <label className="settings-field">
+                <span>{t('file.slots')}</span>
+                <select
+                  value={files.concurrency}
+                  disabled={disabled}
+                  onChange={(e) => setFiles({ ...files, concurrency: Number(e.target.value) })}
+                >
+                  {[1, 2, 3].map((i) => (
+                    <option key={i} value={i}>
+                      {i}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="settings-field">
+                <span>{t('file.target')}</span>
+                <input
+                  value={files.default_target_subdir}
+                  disabled={disabled}
+                  onChange={(e) => setFiles({ ...files, default_target_subdir: e.target.value })}
+                />
+              </label>
+            </div>
+            <div className="settings-toggle-row">
+              <div className="settings-toggle-meta">
+                <strong>{t('file.http')}</strong>
+                <span className="muted">{t('file.risk')}</span>
+              </div>
+              <Switch
+                label={t('file.http')}
+                disabled={disabled}
+                checked={files.allow_http}
+                onChange={(allow_http) => setFiles({ ...files, allow_http })}
+                statusLabel={t(files.allow_http ? 'common.enabled' : 'common.disabled')}
+              />
+            </div>
+          </div>
+        </section>
         <div className="settings-save-bar settings-full">
           <div className="settings-save-info">
             <ErrorMessage message={error} onDismiss={() => setError(null)} />
@@ -486,8 +591,8 @@ export function SettingsPage({
 
       <ConfirmModal
         open={disableConfirmCount !== null && pendingPayload !== null}
-        title={t('settings.disableGalleryTitle')}
-        description={t('settings.disableGalleryDesc', { count: disableConfirmCount ?? 0 })}
+        title={t('file.disable')}
+        description={t('file.impact', { counts: impactText })}
         danger
         busy={saving}
         onConfirm={() => {

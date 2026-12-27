@@ -15,9 +15,10 @@ from pathlib import Path
 import requests
 from gallery_dl import config, exception
 
-from . import credentials, engine, storage
+from . import budget, credentials, direct, engine, storage
 from .db import Store, event, settings, task_row, transition
 from .integrity import sha256_file
+from .inventory import Inventory
 from .models import Fault, require
 from .queue import failure
 
@@ -51,8 +52,9 @@ class SpeedWindow:
             require(self.total - before >= self.MIN_RATE * elapsed, "network")
 
 
-class Job:
+class Job(Inventory):
     def __init__(self, store, tid, attempt):
+        self.budget = budget.Client()
         self.store = store
         self.tid = tid
         self.attempt = attempt
@@ -62,11 +64,13 @@ class Job:
         self.last_request = self.last_item = 0
         self.sample = time.monotonic()
         self.received = 0
+        self.live_written = None
         self.visited = set()
         self.author = None
         self.cursor = None
         self.page_no = 0
         self.dir_name = None
+        self.init_scan()
 
     @contextmanager
     def tx(self, write=True):
@@ -78,52 +82,11 @@ class Job:
         with self.tx() as db:
             db.execute("UPDATE tasks SET phase=?,speed=0 WHERE id=?", (phase, self.tid))
 
-    def expect_items(self, count):
-        # Report file counts only. Timeline and album page totals are not file counts.
-        if self.task["kind"] == "account" or count is None:
-            return
-        require(type(count) is int and 0 < count < 2**63, "incomplete_scan")
-        if self.task["expected_items"] != count:
-            with self.tx() as db:
-                db.execute("UPDATE tasks SET expected_items=? WHERE id=?", (count, self.tid))
-            self.task["expected_items"] = count
-
-    def page(self, cursor):
-        # Account files are already published before the extractor advances the cursor.
-        self.page_no += 1
-        with self.tx() as db:
-            db.execute(
-                "UPDATE tasks SET pages=?,cursor=? WHERE id=?", (self.page_no, cursor, self.tid)
-            )
-            event(db, self.tid, "page_scanned")
-
-    def restore_page(self):
-        t = self.task
-        if t["kind"] != "account" or not t["cursor"] or not t["account_id"]:
-            return
-        with self.tx(False) as db:
-            author = db.execute(
-                "SELECT author FROM account_sources WHERE id=?", (t["account_id"],)
-            ).fetchone()[0]
-            saved = db.execute(
-                """SELECT i.item,s.path,s.hash,s.size FROM task_items i LEFT JOIN saved_media s
-                ON s.item=i.item AND s.author=? AND s.target=? WHERE i.task=? AND i.page<=?""",
-                (author, t["target"], self.tid, t["pages"]),
-            ).fetchall()
-        if all(
-            r["path"] and storage.intact(storage.safe(self.store, r["path"]), r["size"], r["hash"])
-            for r in saved
-        ):
-            self.visited.update(r["item"] for r in saved)
-            self.cursor = t["cursor"]
-            self.page_no = t["pages"]
-        else:
-            with self.tx() as db:
-                db.execute("UPDATE tasks SET cursor=NULL,pages=0 WHERE id=?", (self.tid,))
-
-    def before_request(self):
+    def before_request(self, media=False):
         with self.tx(False) as db:
             self.cfg = settings(db)
+        if media:
+            return
         delay = self.last_request + self.cfg.request_interval_ms / 1000 - time.monotonic()
         if delay > 0:
             time.sleep(delay)
@@ -136,7 +99,14 @@ class Job:
             return
         with self.tx() as db:
             self.cfg = settings(db)
-            storage.check_disk(self.store, self.cfg, self.task["target"])
+            storage.check_disk(
+                self.store, self.cfg, self.task["target"], channel=self.task["channel"]
+            )
+            if self.live_written is not None:
+                db.execute(
+                    "UPDATE file_transfers SET live_written=? WHERE task=?",
+                    (self.live_written, self.tid),
+                )
             db.execute(
                 "UPDATE tasks SET received=received+?,speed=?,updated=? WHERE id=?",
                 (
@@ -190,7 +160,8 @@ class Job:
                     "account_busy",
                 )
             db.execute(
-                "UPDATE account_sources SET handle=? WHERE id=?", (t["handle"], source["id"])
+                "UPDATE account_sources SET handle=? WHERE id=?",
+                (t["handle"], source["id"]),
             )
             db.execute(
                 "UPDATE tasks SET account_id=?,generation=? WHERE id=?",
@@ -213,23 +184,35 @@ class Job:
             raise Fault("unexpected_response") from None
         require(size is None or size >= 0, "unexpected_response")
         storage.check_disk(self.store, self.cfg, self.task["target"], size or 0)
+        self.budget.reserve(size or 0)
         self.sample = time.monotonic()
         window = SpeedWindow()
         # urllib3.read(n) can wait for all n bytes despite a trickling socket.
         read = getattr(response.raw, "read1", None) or response.raw.read
+        prefix = bytearray()
         with temp.open("wb") as file:
             while True:
-                start = time.monotonic()
                 rate = self.cfg.limit
+                amount = max(1, min(65536, rate // 32)) if rate else 65536
+                if size is not None:
+                    if file.tell() == size:
+                        break
+                    amount = min(amount, size - file.tell())
+                if size is None:
+                    self.budget.reserve(amount)
+                amount = self.budget.grant(amount)
+                start = time.monotonic()
                 try:
-                    chunk = read(max(1, min(65536, rate // 32)) if rate else 65536)
+                    chunk = read(amount)
+                    self.budget.consumed(len(chunk))
                 except (ConnectionError, TimeoutError):
                     raise Fault("network") from None
                 if not chunk:
                     break
                 self.received += len(chunk)
                 window.observe(time.monotonic() - start, len(chunk), rate)
-                self.pace(len(chunk), start)
+                if not self.budget.sock:
+                    self.pace(len(chunk), start)
                 if (
                     file.tell() // (4 * 1024 * 1024)
                     != (file.tell() + len(chunk)) // (4 * 1024 * 1024)
@@ -237,18 +220,22 @@ class Job:
                     and not file.tell()
                 ):
                     storage.check_disk(self.store, self.cfg, self.task["target"], len(chunk))
+                if len(prefix) < 4096:
+                    prefix.extend(chunk[: 4096 - len(prefix)])
+                    engine.validate_media(self.task["site"], response, bytes(prefix))
                 file.write(chunk)
+                self.budget.wrote(len(chunk))
                 self.progress()
             require(file.tell() and (size is None or size == file.tell()), "network")
             file.flush()
             os.fsync(file.fileno())
+        self.budget.reserve(0)
 
     def retry_item(self, item, error):
-        # Inline attempts and scheduler retries share the persisted per-item budget.
-        # Leave a delayed attempt for a transient outage.
+        # Inline source substitutions are independent from task cooldowns.
         with self.tx() as db:
             self.cfg = settings(db)
-            limit = self.cfg.max_auto_retries - int(error.code == "network")
+            limit = min(3, self.cfg.max_auto_retries)
             changed = db.execute(
                 """UPDATE task_items SET retries=retries+1
                    WHERE task=? AND item=? AND retries<?""",
@@ -260,6 +247,8 @@ class Job:
 
     def download(self, gallery, item, temp):
         remaining = deque(dict.fromkeys(item.urls))
+        if not remaining and self.author:
+            remaining.extend(self.refresh_account(gallery, item))
         require(remaining, "not_found")
         network = None
         max_inline_retries = 3
@@ -286,7 +275,10 @@ class Job:
                 if not remaining:
                     refresh = getattr(gallery, "refresh_item", None)
                     fresh = refresh(item) if refresh else ()
+                    if not fresh and self.author and isinstance(gallery, engine.Gallery):
+                        fresh = self.refresh_account(gallery, item)
                     remaining.extend(dict.fromkeys(fresh or item.urls))
+                    require(remaining, "not_found")
 
     def fetch(self, gallery, item, part):
         folder = storage.stage(self.store, self.tid, part)
@@ -316,25 +308,13 @@ class Job:
             return
         self.visited.add(item.key)
         t = self.task
-        with self.tx() as db:
-            db.execute(
-                """INSERT OR IGNORE INTO task_items(task,item,part,ordinal,kind,published,page,state)
-                VALUES(?,?,?,?,?,?,?,'pending')""",
-                (
-                    self.tid,
-                    item.key,
-                    part,
-                    item.ordinal,
-                    item.kind,
-                    item.published,
-                    self.page_no + 1,
-                ),
-            )
+        with self.tx(False) as db:
             previous = db.execute(
                 "SELECT * FROM task_items WHERE task=? AND item=?", (self.tid, item.key)
             ).fetchone()
             require(
-                previous["ordinal"] == item.ordinal and previous["part"] == part, "source_changed"
+                previous["ordinal"] == item.ordinal and previous["part"] == part,
+                "source_changed",
             )
             saved = (
                 db.execute(
@@ -352,7 +332,13 @@ class Job:
                     db.execute(
                         """UPDATE task_items SET state='skipped',name=?,size=?,hash=?,error=NULL
                         WHERE task=? AND item=?""",
-                        (saved["path"], saved["size"], saved["hash"], self.tid, item.key),
+                        (
+                            saved["path"],
+                            saved["size"],
+                            saved["hash"],
+                            self.tid,
+                            item.key,
+                        ),
                     )
             return
         require(previous["state"] != "published", "check_publication")
@@ -366,6 +352,12 @@ class Job:
                 return
             path.unlink(missing_ok=True)
         try:
+            if previous["state"] in ("verified", "skipped"):
+                with self.tx() as db:
+                    db.execute(
+                        "UPDATE task_items SET state='pending' WHERE task=? AND item=?",
+                        (self.tid, item.key),
+                    )
             self.fetch(gallery, item, part)
         except Exception as exc:
             code = classify(exc).code
@@ -407,53 +399,34 @@ class Job:
 
     def run(self, source=None):
         t = self.task
+        if t["channel"] == "files":
+            return direct.run(self)
         storage.reconcile(self.store, self.tid)
         account = t["kind"] == "account"
         if not account:
             with self.tx(False) as db:
                 done = db.execute(
-                    "SELECT * FROM publications WHERE task=? AND state='done'", (self.tid,)
+                    "SELECT * FROM publications WHERE task=? AND state='done'",
+                    (self.tid,),
                 ).fetchone()
             if done:
                 require(
                     storage.matches(
-                        storage.safe(self.store, done["path"]), json.loads(done["manifest"])
+                        storage.safe(self.store, done["path"]),
+                        json.loads(done["manifest"]),
                     ),
                     "check_publication",
                 )
                 return self.finish()
         jar = credentials.load(self.store, t["site"], t["revision"]) if t["revision"] else []
-        self.restore_page()
         gallery = source if source is not None else engine.Gallery(self, jar)
-        selected = json.loads(t["media"])
-        for item in gallery:
-            if account:
-                self.bind(item.author)
-                if item.published >= t["end"] or (
-                    t["start"] is not None and item.published < t["start"]
-                ):
-                    continue
-            if item.kind not in selected:
-                continue
-            part = engine.numeric(item.post) if account else "gallery"
-            self.process(gallery, item, part)
-        require(gallery.completed, "incomplete_scan")
-        if account:
-            self.bind(gallery.author)
-        else:
-            require(self.visited, "empty_gallery")
-        with self.tx(False) as db:
-            require(
-                all(
-                    r[0] in self.visited
-                    for r in db.execute("SELECT item FROM task_items WHERE task=?", (self.tid,))
-                ),
-                "source_changed",
-            )
+        try:
+            self.inventory(gallery)
+        finally:
+            if isinstance(gallery, engine.Gallery):
+                gallery.media.close()
         if not account:
-            require(t["expected_items"] in (None, len(self.visited)), "incomplete_scan")
-            self.expect_items(len(self.visited))
-            storage.publish(self, "gallery", gallery.title)
+            storage.publish(self, "gallery", t["scan_title"])
         self.finish()
 
 
@@ -461,7 +434,8 @@ def classify(exc):
     if isinstance(exc, Fault):
         return exc
     if isinstance(
-        exc, (requests.exceptions.SSLError, requests.packages.urllib3.exceptions.SSLError)
+        exc,
+        (requests.exceptions.SSLError, requests.packages.urllib3.exceptions.SSLError),
     ):
         return Fault("tls_error")
     if isinstance(
@@ -494,16 +468,21 @@ def execute(store, tid, attempt, source=None):
         if (
             job
             and job.cursor
+            and not job.frozen
             and error.code in ("incomplete_scan", "unexpected_status", "extraction_failed")
         ):
             # Do not trust an expired cursor. Retry from the beginning with the
             # original time bounds and the index of verified media.
             with store.connection(True) as db:
                 db.execute(
-                    "UPDATE tasks SET cursor=NULL,pages=0 WHERE id=? AND attempt=?", (tid, attempt)
+                    "UPDATE tasks SET cursor=NULL,pages=0 WHERE id=? AND attempt=?",
+                    (tid, attempt),
                 )
             error = Fault("cursor_expired")
         failure(store, tid, attempt, error)
+    finally:
+        if job and job.budget.sock:
+            job.budget.sock.close()
 
 
 if __name__ == "__main__":
@@ -511,4 +490,7 @@ if __name__ == "__main__":
     logging.basicConfig(handlers=[logging.NullHandler()])
     config.set(("cache",), "file", ":memory:")
     sys.addaudithook(engine.public_sockets)
+    if not os.environ.get("NFM_BUDGET_FD"):
+        failure(Store(), *sys.argv[1:], Fault("quota_unavailable"))
+        sys.exit(1)
     execute(Store(), *sys.argv[1:])

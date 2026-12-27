@@ -46,6 +46,14 @@ CREATE INDEX IF NOT EXISTS events ON task_events(task,id);
 CREATE TABLE IF NOT EXISTS publications(
  task TEXT REFERENCES tasks(id) ON DELETE CASCADE, part TEXT, path TEXT, manifest TEXT,
  state TEXT, PRIMARY KEY(task,part));
+CREATE TABLE IF NOT EXISTS file_transfers(
+ task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, source TEXT, source_host TEXT,
+ plaintext INTEGER NOT NULL, filename TEXT, requested TEXT, expected_sha256 TEXT,
+ written INTEGER DEFAULT 0, total INTEGER, etag TEXT, resource TEXT, resume_support TEXT DEFAULT 'unknown',
+ sha256 TEXT, verification TEXT DEFAULT 'pending', revision INTEGER DEFAULT 0, complete INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS scan_pages(
+ task TEXT REFERENCES tasks(id) ON DELETE CASCADE, page INTEGER, cursor_hash TEXT,
+ PRIMARY KEY(task,page), UNIQUE(task,cursor_hash));
 CREATE TABLE IF NOT EXISTS saved_media(
  target TEXT, author TEXT, item TEXT, path TEXT, hash TEXT, size INTEGER,
  PRIMARY KEY(target,author,item));
@@ -57,11 +65,15 @@ class Store:
         self.config = Path(config or os.getenv("CONFIG_DIR", "/data/config")).absolute()
         self.root = Path(downloads or os.getenv("DOWNLOAD_DIR", "/data/downloads")).absolute()
         self.cookies = self.config / "cookies"
+        self.sources = self.config / "sources"
         self.db = self.config / "downloader.sqlite3"
 
     @contextmanager
     def owner(self):
-        require(self.config.is_dir() and self.config.resolve() == self.config, "missing_config")
+        require(
+            self.config.is_dir() and self.config.resolve() == self.config,
+            "missing_config",
+        )
         require(
             self.root not in (self.config, *self.config.parents)
             and self.config not in self.root.parents,
@@ -70,8 +82,14 @@ class Store:
         with (self.config / "instance.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.cookies.mkdir(exist_ok=True, mode=0o700)
-            require(not self.cookies.is_symlink() and not self.db.is_symlink(), "unsafe_config")
+            require(
+                not self.cookies.is_symlink() and not self.db.is_symlink(),
+                "unsafe_config",
+            )
             self.cookies.chmod(0o700)
+            self.sources.mkdir(exist_ok=True, mode=0o700)
+            require(not self.sources.is_symlink(), "unsafe_config")
+            self.sources.chmod(0o700)
             with self.connection() as db:
                 db.commit()
                 db.execute("PRAGMA journal_mode=WAL")
@@ -83,10 +101,46 @@ class Store:
                     r["name"] for r in db.execute("PRAGMA table_info(account_sources)")
                 }:
                     db.execute("ALTER TABLE account_sources ADD COLUMN dir_name TEXT")
-                if "expected_items" not in {
-                    r["name"] for r in db.execute("PRAGMA table_info(tasks)")
-                }:
-                    db.execute("ALTER TABLE tasks ADD COLUMN expected_items INTEGER")
+                for table, additions in {
+                    "tasks": {
+                        "expected_items": "INTEGER",
+                        "channel": "TEXT NOT NULL DEFAULT 'gallery'",
+                        "engine": "TEXT NOT NULL DEFAULT 'gallery-dl'",
+                        "scan_complete": "INTEGER DEFAULT 0",
+                        "excluded": "TEXT DEFAULT '{}'",
+                        "scan_title": "TEXT",
+                        "cooldown_key": "TEXT",
+                    },
+                    "settings": {
+                        "files_pause": "INTEGER DEFAULT 0",
+                        "revision": "INTEGER DEFAULT 0",
+                    },
+                    "task_items": {"post": "TEXT"},
+                    "file_transfers": {"live_written": "INTEGER"},
+                }.items():
+                    columns = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+                    for column, definition in additions.items():
+                        if column not in columns:
+                            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                            if column == "scan_complete":
+                                # Old cursors covered processed pages, not a committed inventory.
+                                db.execute(
+                                    "UPDATE tasks SET cursor=NULL,pages=0 WHERE status!='completed'"
+                                )
+                                db.execute(
+                                    "UPDATE tasks SET scan_complete=1 WHERE status='completed'"
+                                )
+                db.execute("CREATE INDEX IF NOT EXISTS ready ON tasks(channel,status,next_run)")
+                db.execute("UPDATE tasks SET cooldown_key=site WHERE cooldown_key IS NULL")
+                live = {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT source FROM file_transfers WHERE source IS NOT NULL"
+                    )
+                }
+                for path in self.sources.iterdir():
+                    if re.fullmatch(r"[0-9a-f]{32}", path.name) and path.name not in live:
+                        path.unlink()
                 db.execute(
                     "INSERT OR IGNORE INTO settings(id,config) VALUES(1,?)",
                     (Settings().model_dump_json(),),
@@ -138,8 +192,9 @@ def settings(db):
     return Settings.model_validate_json(db.execute("SELECT config FROM settings").fetchone()[0])
 
 
-def paused(db):
-    return bool(db.execute("SELECT global_pause OR gallery_pause FROM settings").fetchone()[0])
+def paused(db, channel="gallery"):
+    flag = "files_pause" if channel == "files" else "gallery_pause"
+    return bool(db.execute(f"SELECT global_pause OR {flag} FROM settings").fetchone()[0])
 
 
 def event(db, task, code, item=None):
@@ -162,6 +217,7 @@ def task_row(db, task):
 
 
 def transition(db, task, status, reason=None):
+    db.execute("UPDATE file_transfers SET live_written=NULL WHERE task=?", (task,))
     db.execute(
         "UPDATE tasks SET status=?,reason=?,attempt=NULL,speed=0,updated=? WHERE id=?",
         (status, reason, time.time(), task),

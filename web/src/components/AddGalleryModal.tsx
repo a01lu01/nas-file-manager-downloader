@@ -625,6 +625,9 @@ export function AddGalleryModal({
                       ) : null}
                       <span className="tasks-mini-tag">{t('add.rowNum', { row: row.row })}</span>
                       {row.site ? <SiteBadge site={row.site} /> : null}
+                      {row.resolved.notice && (
+                        <span className="tasks-mini-tag">{tCode(row.resolved.notice)}</span>
+                      )}
                       {row.kind ? (
                         <span className="tasks-mini-tag">{t(`kind.${row.kind}`)}</span>
                       ) : null}

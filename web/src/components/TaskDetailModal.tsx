@@ -13,6 +13,7 @@ import { TaskProgress } from './TaskProgress';
 
 interface TaskDetailModalProps {
   taskId: string | null;
+  onRestart?: () => void;
   onClose: () => void;
 }
 
@@ -52,8 +53,11 @@ function CopyValue({ value }: { value: string }) {
   );
 }
 
-export function TaskDetailModal({ taskId, onClose }: TaskDetailModalProps) {
+export function TaskDetailModal({ taskId, onClose, onRestart }: TaskDetailModalProps) {
   const { lang, t, tCode } = useI18n();
+  const [replacement, setReplacement] = useState('');
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<DetailTab>('info');
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [items, setItems] = useState<TaskItemDetail[]>([]);
@@ -101,11 +105,16 @@ export function TaskDetailModal({ taskId, onClose }: TaskDetailModalProps) {
       open={Boolean(taskId)}
       title={t('detail.title')}
       wide
+      busy={busy}
       onClose={onClose}
       footer={
         <>
-          <RefreshButton loading={loading} disabled={loadingMore} onClick={() => void load()} />
-          <button type="button" className="primary" onClick={onClose}>
+          <RefreshButton
+            loading={loading}
+            disabled={loadingMore || busy}
+            onClick={() => void load()}
+          />
+          <button type="button" className="primary" disabled={busy} onClick={onClose}>
             {t('common.close')}
           </button>
         </>
@@ -119,104 +128,225 @@ export function TaskDetailModal({ taskId, onClose }: TaskDetailModalProps) {
         onChange={setTab}
         items={[
           { id: 'info', label: t('detail.tabInfo') },
-          { id: 'items', label: t('detail.tabItems', { count: summary?.total ?? items.length }) },
+          ...(detail?.channel === 'files'
+            ? []
+            : [
+                {
+                  id: 'items' as const,
+                  label: t('detail.tabItems', { count: summary?.total ?? items.length }),
+                },
+              ]),
           { id: 'logs', label: t('detail.tabLogs') },
         ]}
       >
         {loading && !detail ? <Empty loading compact title={t('common.loading')} /> : null}
 
         {detail && tab === 'info' ? (
-          <dl className="tasks-detail-list">
-            <div>
-              <dt>{t('detail.taskId')}</dt>
-              <CopyValue value={detail.id} />
-            </div>
-            <div>
-              <dt>{t('detail.batchId')}</dt>
-              <CopyValue value={detail.batch_id} />
-            </div>
-            <div>
-              <dt>{t('detail.sourceUrl')}</dt>
-              <dd>
-                <code>{detail.url}</code>
-              </dd>
-            </div>
-            <div>
-              <dt>{t('detail.siteAndKind')}</dt>
-              <dd className="tasks-tag-row">
-                <SiteBadge site={detail.site} />
-                <span className="tasks-mini-tag">{t(`kind.${detail.kind}`)}</span>
-                {detail.handle ? <span className="tasks-mini-tag">@{detail.handle}</span> : null}
-              </dd>
-            </div>
-            <div>
-              <dt>{t('detail.statusAndPhase')}</dt>
-              <dd className="tasks-tag-row">
-                <StatusBadge status={detail.status} />
-                <span className="tasks-mini-tag">
-                  {t(`phase.${detail.phase}` as Parameters<typeof t>[0]) || detail.phase}
-                </span>
-              </dd>
-            </div>
-            {detail.reason ? (
+          <>
+            <dl className="tasks-detail-list">
               <div>
-                <dt>{t('detail.pauseOrError')}</dt>
-                <dd className={detail.status === 'failed' ? 'task-error' : undefined}>
-                  {tCode(detail.reason)} ({detail.reason})
+                <dt>{t('detail.taskId')}</dt>
+                <CopyValue value={detail.id} />
+              </div>
+              <div>
+                <dt>{t('detail.batchId')}</dt>
+                <CopyValue value={detail.batch_id} />
+              </div>
+              {detail.channel === 'files' ? (
+                <>
+                  <div>
+                    <dt>{t('file.files')}</dt>
+                    <dd>
+                      {detail.source_host} · {detail.filename || '—'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{t('detail.targetDir')}</dt>
+                    <dd>files/{detail.target}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('file.resumeLabel')}</dt>
+                    <dd>
+                      {t(
+                        detail.resume_support === 'unknown'
+                          ? 'file.unknownSupport'
+                          : `file.${detail.resume_support}`
+                      )}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{t('file.verification')}</dt>
+                    <dd>{t(`file.${detail.verification}`)}</dd>
+                  </div>
+                  {detail.expected_sha256 && (
+                    <div>
+                      <dt>{t('file.digest')}</dt>
+                      <CopyValue value={detail.expected_sha256} />
+                    </div>
+                  )}
+                  {detail.sha256 && (
+                    <div>
+                      <dt>SHA-256</dt>
+                      <CopyValue value={detail.sha256} />
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div>
+                    <dt>{t('detail.sourceUrl')}</dt>
+                    <dd>
+                      <code>{detail.url}</code>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{t('detail.siteAndKind')}</dt>
+                    <dd className="tasks-tag-row">
+                      <SiteBadge site={detail.site} />
+                      <span className="tasks-mini-tag">{t(`kind.${detail.kind}`)}</span>
+                      {detail.handle ? (
+                        <span className="tasks-mini-tag">@{detail.handle}</span>
+                      ) : null}
+                    </dd>
+                  </div>
+                </>
+              )}
+              <div>
+                <dt>{t('detail.statusAndPhase')}</dt>
+                <dd className="tasks-tag-row">
+                  <StatusBadge status={detail.status} />
+                  <span className="tasks-mini-tag">
+                    {t(`phase.${detail.phase}` as Parameters<typeof t>[0]) || detail.phase}
+                  </span>
                 </dd>
               </div>
-            ) : null}
-            <div>
-              <dt>{t('detail.modeAndRange')}</dt>
-              <dd>
-                {t(`mode.${detail.mode}`)}
-                {detail.start || detail.end
-                  ? ` · ${formatTimestamp(detail.start, lang)} → ${formatTimestamp(detail.end, lang)}`
-                  : ''}
-              </dd>
-            </div>
-            <div>
-              <dt>{t('detail.mediaTypes')}</dt>
-              <dd>{detail.media.map((m) => t(`media.${m}`)).join(' / ')}</dd>
-            </div>
-            <div>
-              <dt>{t('detail.authMode')}</dt>
-              <dd>{t(`auth.${detail.auth}`)}</dd>
-            </div>
-            <div>
-              <dt>{t('detail.targetDir')}</dt>
-              <dd>
-                <code>galleries/{detail.target || ''}</code> · {t(`format.${detail.output}`)}
-              </dd>
-            </div>
-            <div>
-              <dt>{t('queue.colProgress')}</dt>
-              <dd>
-                <TaskProgress task={detail} />
-              </dd>
-            </div>
-            <div>
-              <dt>{t('detail.retryInfo')}</dt>
-              <dd>
-                {t('queue.retriesCount', { count: detail.retries })}
-                {detail.next_run > 0 ? ` · ${formatTimestamp(detail.next_run, lang)}` : ''}
-              </dd>
-            </div>
-            <div>
-              <dt>{t('detail.publishedPaths')}</dt>
-              <dd>
-                {detail.paths.length > 0 ? (
-                  <ul className="detail-paths">
-                    {detail.paths.map((p) => (
-                      <li key={p}>{p}</li>
-                    ))}
-                  </ul>
-                ) : (
-                  <span className="muted">{t('detail.noPaths')}</span>
-                )}
-              </dd>
-            </div>
-          </dl>
+              {detail.reason ? (
+                <div>
+                  <dt>{t('detail.pauseOrError')}</dt>
+                  <dd className={detail.status === 'failed' ? 'task-error' : undefined}>
+                    {tCode(detail.reason)} ({detail.reason})
+                  </dd>
+                </div>
+              ) : null}
+              {detail.channel === 'gallery' ? (
+                <>
+                  {Object.entries(detail.excluded ?? {}).map(([code, count]) => (
+                    <div key={code}>
+                      <dt>{t('file.excluded')}</dt>
+                      <dd>
+                        {tCode(code)} · {count}
+                      </dd>
+                    </div>
+                  ))}
+                  <div>
+                    <dt>{t('detail.modeAndRange')}</dt>
+                    <dd>
+                      {t(`mode.${detail.mode}`)}
+                      {detail.start || detail.end
+                        ? ` · ${formatTimestamp(detail.start, lang)} → ${formatTimestamp(detail.end, lang)}`
+                        : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{t('detail.mediaTypes')}</dt>
+                    <dd>{detail.media.map((m) => t(`media.${m}`)).join(' / ')}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('detail.authMode')}</dt>
+                    <dd>{t(`auth.${detail.auth}`)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('detail.targetDir')}</dt>
+                    <dd>
+                      <code>galleries/{detail.target || ''}</code> · {t(`format.${detail.output}`)}
+                    </dd>
+                  </div>
+                </>
+              ) : null}
+              <div>
+                <dt>{t('queue.colProgress')}</dt>
+                <dd>
+                  <TaskProgress task={detail} />
+                </dd>
+              </div>
+              <div>
+                <dt>{t('detail.retryInfo')}</dt>
+                <dd>
+                  {t('queue.retriesCount', { count: detail.retries })}
+                  {detail.next_run > 0 ? ` · ${formatTimestamp(detail.next_run, lang)}` : ''}
+                </dd>
+              </div>
+              <div>
+                <dt>{t('detail.publishedPaths')}</dt>
+                <dd>
+                  {detail.paths.length > 0 ? (
+                    <ul className="detail-paths">
+                      {detail.paths.map((p) => (
+                        <li key={p}>{p}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <span className="muted">{t('detail.noPaths')}</span>
+                  )}
+                </dd>
+              </div>
+            </dl>
+            {detail.channel === 'files' &&
+              (detail.status === 'paused' || detail.status === 'failed') && (
+                <fieldset className="dl-file-row" disabled={busy || loading}>
+                  <legend>{t('file.restart')}</legend>
+                  <label className="settings-field">
+                    <span>{t('file.replace')}</span>
+                    <input
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={replacement}
+                      onChange={(e) => {
+                        setConfirmed(false);
+                        setReplacement(e.target.value);
+                      }}
+                    />
+                  </label>
+                  {/^(http:)/i.test(replacement.trim()) && (
+                    <p className="task-error">{t('file.risk')}</p>
+                  )}
+                  <label className="add-check-label">
+                    <input
+                      type="checkbox"
+                      checked={confirmed}
+                      onChange={(e) => setConfirmed(e.target.checked)}
+                    />
+                    {t('file.confirm')}
+                  </label>
+                  <button
+                    type="button"
+                    className="danger"
+                    disabled={!confirmed}
+                    onClick={async () => {
+                      setBusy(true);
+                      setError(null);
+                      try {
+                        await api.restartFile(
+                          detail.id,
+                          detail.file_revision,
+                          replacement.trim() || undefined
+                        );
+                        setReplacement('');
+                        onRestart?.();
+                        await load();
+                      } catch (err) {
+                        setError(tCode(err instanceof ApiError ? err.code : 'network_error'));
+                      } finally {
+                        setBusy(false);
+                        setConfirmed(false);
+                      }
+                    }}
+                  >
+                    {t('file.restart')}
+                  </button>
+                </fieldset>
+              )}
+          </>
         ) : null}
 
         {detail && tab === 'items' ? (

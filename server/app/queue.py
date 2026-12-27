@@ -6,9 +6,9 @@ import uuid
 
 from pydantic import ValidationError
 
-from . import credentials, sites
+from . import credentials, links, sites
 from .db import event, hold_site, paused, settings, task_row, transition
-from .models import Entry, Fault, bounds, digest, directory, require
+from .models import Entry, Fault, FileEntry, bounds, digest, directory, require
 from .storage import check_disk
 
 ACTIVE = ("pending", "running", "cooling_down")
@@ -17,8 +17,29 @@ CONTROLLED = """status IN ('running','pending','cooling_down')
     OR (status='paused' AND reason='system')"""
 
 
+def affected(db, channel):
+    return [
+        r[0]
+        for r in db.execute(
+            f"SELECT id FROM tasks WHERE channel=? AND ({CONTROLLED}) ORDER BY id",
+            (channel,),
+        )
+    ]
+
+
+def impact(db):
+    revision = db.execute("SELECT revision FROM settings").fetchone()[0]
+    ids = {c: affected(db, c) for c in ("gallery", "files")}
+    return {
+        "revision": revision,
+        "channels": {
+            c: {"count": len(rows), "token": digest([revision, c, rows])} for c, rows in ids.items()
+        },
+    }
+
+
 def gallery_impact(db):
-    return db.execute(f"SELECT count(*) FROM tasks WHERE {CONTROLLED}").fetchone()[0]
+    return len(affected(db, "gallery"))
 
 
 def normalize(db, entry, cfg, store, usable):
@@ -31,7 +52,12 @@ def normalize(db, entry, cfg, store, usable):
         require(
             all(
                 x is None
-                for x in (entry.auth, entry.media, entry.target_subdir, entry.output_format)
+                for x in (
+                    entry.auth,
+                    entry.media,
+                    entry.target_subdir,
+                    entry.output_format,
+                )
             ),
             "account_options_locked",
         )
@@ -98,6 +124,12 @@ def normalize(db, entry, cfg, store, usable):
 
 def submit(store, rows, preview=False):
     require(1 <= len(rows) <= 100, "batch_size")
+    channels = {
+        r.get("channel", "gallery")
+        for r in rows
+        if isinstance(r, dict) and r.get("channel", "gallery") in ("files", "gallery")
+    }
+    require(len(channels) <= 1, "mixed_channels")
     results = []
     seen = set()
     usable = {}
@@ -109,7 +141,16 @@ def submit(store, rows, preview=False):
             answer = {"row": index + 1}
             results.append(answer)
             try:
-                entry = Entry.model_validate(raw)
+                require(isinstance(raw, dict), "invalid_entry")
+                channel = raw.get("channel", "gallery")
+                require(channel in ("gallery", "files"), "invalid_channel")
+                file = channel == "files"
+                # Keep the 0.1.2 fingerprint byte for byte, including omitted defaults.
+                entry = (
+                    FileEntry.model_validate(raw)
+                    if file
+                    else Entry.model_validate({k: v for k, v in raw.items() if k != "channel"})
+                )
                 fingerprint = digest(entry.model_dump())
                 if not preview:
                     require(entry.request_key, "request_key_required")
@@ -127,39 +168,65 @@ def submit(store, rows, preview=False):
                             replayed=True,
                         )
                         continue
-                data = normalize(db, entry, cfg, store, usable)
-                answer.update(
-                    {
-                        k: data[k]
-                        for k in (
-                            "site",
-                            "kind",
-                            "mode",
-                            "auth",
-                            "handle",
-                            "start",
-                            "end",
-                            "target",
-                            "output",
-                        )
+                if file:
+                    params = links.normalize(entry, cfg.channels.files)
+                    key = digest([channel, entry.url, params])
+                    data = {
+                        "channel": channel,
+                        "engine": "http-stream",
+                        "kind": "file",
+                        "url": params["source_host"],
+                        "cooldown_key": "file:" + params["source_host"],
+                        "target": params["target"],
                     }
-                )
-                answer.update(channel="gallery", media=json.loads(data["media"]))
-                key = digest(
-                    {
-                        k: v
-                        for k, v in data.items()
-                        if k not in ("account_id", "generation", "revision")
-                    }
-                )
+                    answer.update(channel=channel, kind="file", **params)
+                else:
+                    data = normalize(db, entry, cfg, store, usable)
+                    answer.update(
+                        {
+                            k: data[k]
+                            for k in (
+                                "site",
+                                "kind",
+                                "mode",
+                                "auth",
+                                "handle",
+                                "start",
+                                "end",
+                                "target",
+                                "output",
+                            )
+                        }
+                    )
+                    answer.update(channel="gallery", media=json.loads(data["media"]))
+                    if (
+                        data["kind"] == "post"
+                        and "/status/" in data["url"]
+                        and entry.url
+                        and entry.url.split("?")[0].split("#")[0].rstrip("/").rsplit("/", 2)[-2]
+                        in ("photo", "video")
+                    ):
+                        answer.update(notice="whole_post")
+                    elif not sites.get(data["site"]).transport.cookies and json.loads(
+                        data["media"]
+                    ) == ["photo"]:
+                        answer.update(notice="images_only")
+                    key = digest(
+                        {
+                            k: v
+                            for k, v in data.items()
+                            if k not in ("account_id", "generation", "revision")
+                        }
+                    )
+                    data.update(cooldown_key=data["site"])
                 require(key not in seen, "duplicate")
                 seen.add(key)
-                require(cfg.channels.gallery.enabled, "channel_disabled")
-                check_disk(store, cfg, data["target"])
+                require(getattr(cfg.channels, channel).enabled, "channel_disabled")
+                check_disk(store, cfg, data["target"], channel=channel)
                 reason = None
-                if data["auth"] == "cookie" and not data["revision"]:
+                if not file and data["auth"] == "cookie" and not data["revision"]:
                     reason = "credential_required"
-                elif paused(db):
+                elif paused(db, channel):
                     reason = "system"
                 status = "paused" if reason else "pending"
                 if preview:
@@ -175,7 +242,7 @@ def submit(store, rows, preview=False):
                             answer["last_success_until"] = matches[0]["checked"]
                     answer.update(status=status, reason=reason)
                     continue
-                if data["account_id"]:
+                if data.get("account_id"):
                     require(
                         not db.execute(
                             """SELECT 1 FROM tasks WHERE account_id=? AND
@@ -204,6 +271,8 @@ def submit(store, rows, preview=False):
                     f"INSERT INTO tasks({','.join(data)}) VALUES({','.join('?' for _ in data)})",
                     tuple(data.values()),
                 )
+                if file:
+                    links.insert(store, db, tid, entry, params)
                 event(db, tid, reason or status)
                 answer.update(status=status, reason=reason, task_id=tid, batch_id=batch)
             except (ValidationError, UnicodeError):
@@ -220,18 +289,24 @@ def submit(store, rows, preview=False):
 
 
 def sync_controls(db):
-    enabled = settings(db).channels.gallery.enabled
-    blocked = paused(db)
+    cfg = settings(db)
     for row in db.execute(
-        f"SELECT id,status,reason,next_run FROM tasks WHERE {CONTROLLED}"
+        f"""SELECT t.id,t.status,t.channel,t.reason,t.next_run,f.plaintext FROM tasks t
+        LEFT JOIN file_transfers f ON f.task=t.id WHERE {CONTROLLED}"""
     ).fetchall():
+        enabled = getattr(cfg.channels, row["channel"]).enabled
+        blocked = paused(db, row["channel"])
         if not enabled:
             transition(db, row["id"], "paused", "channel_disabled")
+        elif row["plaintext"] and not cfg.channels.files.allow_http:
+            transition(db, row["id"], "paused", "http_disabled")
         elif blocked and row["status"] != "paused":
             transition(db, row["id"], "paused", "system")
         elif not blocked and row["status"] == "paused":
             transition(
-                db, row["id"], "cooling_down" if row["next_run"] > time.time() else "pending"
+                db,
+                row["id"],
+                "cooling_down" if row["next_run"] > time.time() else "pending",
             )
 
 
@@ -240,7 +315,9 @@ def action(store, db, tid, op):
     state = t["status"]
     if op == "pause":
         require(
-            state in ACTIVE or (state == "paused" and t["reason"] == "system"), "invalid_state", 409
+            state in ACTIVE or (state == "paused" and t["reason"] == "system"),
+            "invalid_state",
+            409,
         )
         transition(db, tid, "paused", "user")
     elif op == "cancel":
@@ -254,8 +331,21 @@ def action(store, db, tid, op):
             409,
         )
         cfg = settings(db)
-        require(cfg.channels.gallery.enabled, "channel_disabled", 409)
-        check_disk(store, cfg, t["target"])
+        require(getattr(cfg.channels, t["channel"]).enabled, "channel_disabled", 409)
+        if t["channel"] == "files":
+            f = db.execute("SELECT * FROM file_transfers WHERE task=?", (tid,)).fetchone()
+            require(
+                not f["plaintext"] or cfg.channels.files.allow_http,
+                "http_disabled",
+                409,
+            )
+            require(
+                f["verification"] != "mismatch"
+                and (not f["written"] or f["complete"] or f["resume_support"] == "supported"),
+                "restart_required",
+                409,
+            )
+        check_disk(store, cfg, t["target"], channel=t["channel"])
         if t["account_id"]:
             source = db.execute(
                 "SELECT generation FROM account_sources WHERE id=?", (t["account_id"],)
@@ -288,8 +378,11 @@ def action(store, db, tid, op):
             )
         if op == "retry":
             db.execute("UPDATE tasks SET retries=0,next_run=0 WHERE id=?", (tid,))
-            db.execute("UPDATE task_items SET retries=0 WHERE task=? AND state='failed'", (tid,))
-        if paused(db):
+            db.execute(
+                "UPDATE task_items SET retries=0 WHERE task=? AND state='failed'",
+                (tid,),
+            )
+        if paused(db, t["channel"]):
             transition(db, tid, "paused", "system")
         else:
             transition(
@@ -300,25 +393,38 @@ def action(store, db, tid, op):
     return {"id": tid, "status": task_row(db, tid)["status"]}
 
 
-def claim(store):
+def claim(store, channel="gallery", exclude=()):
+    require(channel in ("gallery", "files"), "invalid_channel")
     with store.connection(True) as db:
         now = time.time()
         cfg = settings(db)
+        cap = 1 if channel == "gallery" else cfg.channels.files.concurrency
         if (
-            not cfg.channels.gallery.enabled
-            or paused(db)
-            or db.execute("SELECT 1 FROM tasks WHERE status='running'").fetchone()
+            not getattr(cfg.channels, channel).enabled
+            or paused(db, channel)
+            or db.execute(
+                "SELECT count(*) FROM tasks WHERE channel=? AND status='running'",
+                (channel,),
+            ).fetchone()[0]
+            >= cap
         ):
             return
         for row in db.execute(
-            """SELECT t.* FROM tasks t LEFT JOIN site_limits l ON l.site=t.site
-            WHERE t.status IN ('pending','cooling_down') AND t.next_run<=? AND coalesce(l.until,0)<=?
+            """SELECT t.* FROM tasks t LEFT JOIN site_limits l ON l.site=t.cooldown_key
+            WHERE t.channel=? AND t.status IN ('pending','cooling_down') AND t.next_run<=? AND coalesce(l.until,0)<=?
             ORDER BY t.rowid""",
-            (now, now),
+            (channel, now, now),
         ).fetchall():
             tid = row["id"]
+            if tid in exclude:
+                continue
             try:
-                check_disk(store, cfg, row["target"])
+                check_disk(store, cfg, row["target"], channel=channel)
+                if channel == "files":
+                    f = db.execute(
+                        "SELECT plaintext FROM file_transfers WHERE task=?", (tid,)
+                    ).fetchone()
+                    require(not f[0] or cfg.channels.files.allow_http, "http_disabled")
                 if row["auth"] == "cookie":
                     cred = credentials.get(db, row["site"])
                     require(
@@ -333,7 +439,7 @@ def claim(store):
             attempt = uuid.uuid4().hex
             db.execute(
                 """UPDATE tasks SET status='running',attempt=?,reason=NULL,next_run=0,
-                phase='extracting',updated=?,end=CASE WHEN kind='account' THEN coalesce(end,?) ELSE end END
+                phase=CASE WHEN channel='files' THEN 'connecting' WHEN scan_complete THEN 'downloading' ELSE 'scanning' END,updated=?,end=CASE WHEN kind='account' THEN coalesce(end,?) ELSE end END
                 WHERE id=?""",
                 (attempt, now, now, tid),
             )
@@ -347,21 +453,33 @@ def failure(store, tid, attempt, error):
         if not t:
             return
         code = error.code
+        if t["channel"] == "files":
+            f = db.execute("SELECT * FROM file_transfers WHERE task=?", (tid,)).fetchone()
+            if code == "restart_required":
+                db.execute(
+                    "UPDATE file_transfers SET resume_support='unsupported' WHERE task=?",
+                    (tid,),
+                )
+            elif (
+                code in ("network", "engine_interrupted")
+                and f["written"]
+                and not f["complete"]
+                and f["resume_support"] != "supported"
+            ):
+                code = "restart_required"
         if code in ("network", "rate_limited", "engine_interrupted", "cursor_expired"):
             cfg = settings(db)
             until = time.time() + max(error.wait, cfg.cooldown_network_minutes * 60)
-            db.execute("INSERT OR REPLACE INTO site_limits VALUES(?,?)", (t["site"], until))
-            item = db.execute(
-                "SELECT item,retries FROM task_items WHERE task=? AND state='failed' LIMIT 1",
-                (tid,),
-            ).fetchone()
-            if (item["retries"] if item else t["retries"]) < cfg.max_auto_retries:
-                if item:
-                    db.execute(
-                        "UPDATE task_items SET retries=retries+1 WHERE task=? AND item=?",
-                        (tid, item["item"]),
-                    )
-                db.execute("UPDATE tasks SET retries=retries+1,next_run=? WHERE id=?", (until, tid))
+            db.execute(
+                """INSERT INTO site_limits VALUES(?,?) ON CONFLICT(site)
+                DO UPDATE SET until=max(until,excluded.until)""",
+                (t["cooldown_key"], until),
+            )
+            if t["retries"] < cfg.max_auto_retries:
+                db.execute(
+                    "UPDATE tasks SET retries=retries+1,next_run=? WHERE id=?",
+                    (until, tid),
+                )
                 transition(db, tid, "cooling_down", code)
                 return
         if code in ("credential_invalid", "credential_unavailable") and t["auth"] == "cookie":
@@ -371,6 +489,11 @@ def failure(store, tid, attempt, error):
             )
             hold_site(db, t["site"], code)
         elif code in (
+            "quota_exceeded",
+            "restart_required",
+            "checksum_mismatch",
+            "source_unavailable",
+            "quota_unavailable",
             "low_space",
             "volume_unavailable",
             "unsafe_path",

@@ -41,15 +41,29 @@ class Channel(Model):
     download_limit_bps: Rate = 0
 
 
+class FileChannel(Channel):
+    concurrency: int = Field(2, ge=1, le=3)
+    allow_http: bool = False
+    default_target_subdir: str = ""
+
+    @field_validator("default_target_subdir")
+    @classmethod
+    def valid_directory(cls, value):
+        try:
+            return directory(value)
+        except Fault as exc:
+            raise ValueError(exc.code) from exc
+
+
 class Channels(Model):
     gallery: Channel = Channel()
     video: Channel = Channel()
-    files: Channel = Channel()
+    files: FileChannel = FileChannel()
     bt: Channel = Channel()
 
     @model_validator(mode="after")
     def supported(self):
-        for channel in (self.video, self.files, self.bt):
+        for channel in (self.video, self.bt):
             if channel.enabled or channel.download_limit_bps:
                 raise ValueError("channel_unavailable")
         return self
@@ -76,10 +90,28 @@ class Settings(Model):
 
     @property
     def limit(self):
+        return self.limit_for("gallery")
+
+    def limit_for(self, channel):
         return min(
-            filter(bool, (self.download_limit_bps, self.channels.gallery.download_limit_bps)),
+            filter(
+                bool,
+                (
+                    self.download_limit_bps,
+                    getattr(self.channels, channel).download_limit_bps,
+                ),
+            ),
             default=0,
         )
+
+
+class FileEntry(Model):
+    channel: Literal["files"]
+    request_key: str | None = Field(None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
+    url: str = Field(min_length=1, max_length=8192)
+    target_subdir: str | None = None
+    filename: str | None = None
+    expected_sha256: str | None = None
 
 
 class Entry(Model):

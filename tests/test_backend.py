@@ -576,21 +576,23 @@ class Backend(unittest.TestCase):
             (self.store.root / info["paths"][0] / "0002_111_2.png").read_bytes(), png()
         )
 
-    def test_inline_failure_shares_budget_with_scheduler(self):
+    def test_inline_failure_and_task_cooldown_have_independent_limits(self):
         tid = self.add()
         source = Source(asset(1))
         with patch.object(source, "open", side_effect=Fault("network")) as failed:
             execute(self.store, *queue.claim(self.store), source)
             info = self.info(tid)
-            self.assertEqual(failed.call_count, 3)
+            self.assertEqual(failed.call_count, 4)
             self.assertEqual((info["status"], info["items"][0]["retries"]), ("cooling_down", 3))
             self.assertEqual(info["retries"], 1)
             with self.store.connection(True) as db:
                 db.execute("DELETE FROM site_limits")
                 db.execute("UPDATE tasks SET next_run=0")
             execute(self.store, *queue.claim(self.store), source)
-            self.assertEqual(failed.call_count, 4)
-            self.assertEqual(self.info(tid)["status"], "failed")
+            self.assertEqual(failed.call_count, 5)
+            self.assertEqual(self.info(tid)["items"][0]["retries"], 3)
+            self.assertEqual(self.info(tid)["retries"], 2)
+            self.assertEqual(self.info(tid)["status"], "cooling_down")
             self.assertFalse((self.store.root / ".staging" / tid / "gallery/.item.part").exists())
 
     def test_inline_disabled_blocked_or_deferred(self):
@@ -829,7 +831,7 @@ class Backend(unittest.TestCase):
             info = self.run_job()
         self.assertEqual(info["items"][0]["item"], "123_987")
         self.assertEqual(info["paths"], ["galleries/x/example/20220101_123_01_987.png"])
-        self.assertIsNone(info["expected_items"])
+        self.assertEqual(info["expected_items"], 1)
 
     def test_single_post_filtered_total_before_download_and_readable_name(self):
         tid = self.add(url="https://x.com/Example/status/123", media=["photo"], output_format="zip")
@@ -929,7 +931,7 @@ class Backend(unittest.TestCase):
             self.assertRaises(RuntimeError),
         ):
             self.run_job(Source(*items))
-        self.assertEqual(self.info(tid)["counts"], {"verified": 1})
+        self.assertEqual(self.info(tid)["counts"], {"verified": 1, "pending": 1})
         scheduler.startup(self.store)
         source = Source(*items)
         with (
@@ -940,7 +942,7 @@ class Backend(unittest.TestCase):
         self.assertEqual(source.opened, [])
         self.assertEqual(self.info(tid)["paths"], [])
         scheduler.startup(self.store)
-        self.assertEqual(self.info(tid)["counts"], {"published": 1})
+        self.assertEqual(self.info(tid)["counts"], {"published": 1, "pending": 1})
         self.assertIsNone(self.accounts()[0]["last_success_until"])
         source = Source(*items)
         result = self.run_job(source)
@@ -986,8 +988,16 @@ class Backend(unittest.TestCase):
             row = db.execute(
                 "SELECT item,name,size,hash FROM task_items WHERE task=?", (tid,)
             ).fetchone()
-            manifest = {"author": "77", "inode": path.stat().st_ino, "files": [dict(row)]}
+            manifest = {
+                "author": "77",
+                "inode": path.stat().st_ino,
+                "files": [dict(row)],
+            }
             db.execute("UPDATE account_sources SET dir_name=NULL")
+            db.execute(
+                "UPDATE tasks SET scan_complete=0,expected_items=NULL WHERE id=?",
+                (tid,),
+            )
             db.execute(
                 "INSERT INTO publications VALUES(?, '111', ?, ?, 'intent')",
                 (tid, relative, json.dumps(manifest)),
@@ -1026,7 +1036,7 @@ class Backend(unittest.TestCase):
             self.assertRaises(RuntimeError),
         ):
             self.run_job(source)
-        self.assertEqual(source.opened, ["111_2"])
+        self.assertEqual(source.opened, ["111_1", "111_2"])
         scheduler.startup(self.store)
         result = self.run_job(Source())
         self.assertEqual(result["status"], "completed")
@@ -1044,7 +1054,9 @@ class Backend(unittest.TestCase):
         token = queue.claim(self.store)
         until = self.info(token[0])["end"]
         execute(
-            self.store, *token, Source(asset(4, 222, since), asset(5, 223, since), Fault("network"))
+            self.store,
+            *token,
+            Source(asset(4, 222, since), asset(5, 223, since), Fault("network")),
         )
         self.assertEqual(self.accounts()[0]["last_success_until"], since)
         self.act(token[0], "retry")
@@ -1052,7 +1064,7 @@ class Backend(unittest.TestCase):
             db.execute("DELETE FROM site_limits")
         src = Source(asset(4, 222, since), asset(5, 223, since), asset(9, 224, until), asset(1))
         self.run_job(src)
-        self.assertEqual(src.opened, [])  # published before the interrupted scan
+        self.assertEqual(src.opened, ["222_4", "223_5"])  # incomplete scans never publish
         self.assertEqual(self.info(token[0])["counts"], {"published": 2})
         self.assertEqual(self.accounts()[0]["last_success_until"], until)
         self.add("second", None, account_id=aid, mode="incremental")
@@ -1115,7 +1127,7 @@ class Backend(unittest.TestCase):
             db.execute("DELETE FROM site_limits")
         source = Source(asset(1), asset(2, 222))
         self.run_job(source)
-        self.assertEqual(source.opened, ["222_2"])
+        self.assertEqual(source.opened, ["111_1", "222_2"])
 
     def test_retry_damaged_stage_only(self):
         tid = self.add()
@@ -1125,7 +1137,7 @@ class Backend(unittest.TestCase):
         scheduler.startup(self.store)
         source = Source(asset(1), asset(2, ordinal=2), asset(3, ordinal=3))
         self.run_job(source)
-        self.assertEqual(source.opened, ["111_1", "111_3"])
+        self.assertEqual(source.opened, ["111_1", "111_2", "111_3"])
 
     def test_resume_auth_and_access_identity(self):
         self.cookie()
@@ -1188,7 +1200,10 @@ class Backend(unittest.TestCase):
                 if second and missing:
                     return response(b"", 503)
                 return response(
-                    {"data": [{"hash_id": "Two" if second else "One"}], "total_count": 2}
+                    {
+                        "data": [{"hash_id": "Two" if second else "One"}],
+                        "total_count": 2,
+                    }
                 )
             if "/projects/" in request.url:
                 number = 2 if "Two.json" in request.url else 1
@@ -1214,7 +1229,7 @@ class Backend(unittest.TestCase):
             execute(self.store, *queue.claim(self.store))
             result = self.info(tid)
             self.assertEqual(result["status"], "cooling_down")
-            self.assertEqual(result["counts"], {"verified": 1})
+            self.assertEqual(result["counts"], {"pending": 1})
             self.assertIsNone(result["expected_items"])  # project count != media count
             self.assertFalse(result["paths"])
             self.act(tid, "retry")
@@ -1250,6 +1265,10 @@ class Backend(unittest.TestCase):
         }
         self.assertEqual(data["status_counts"], counts)
         other = self.api.get("/api/tasks?site=x&status=paused,paused&offset=1").json()
+        self.assertEqual(
+            other.pop("channel_status_counts"),
+            {"gallery": counts, "files": dict.fromkeys(counts, 0)},
+        )
         self.assertEqual(other, {"total": 1, "items": [], "status_counts": counts})
         self.assertEqual(self.api.get("/api/tasks?status=pending,bad").status_code, 422)
 
@@ -1375,10 +1394,20 @@ class WebContract(unittest.TestCase):
                 {"authenticated": False, "version": api.app.version},
             )
             self.assertEqual(api.get("/api/system/status").status_code, 401)
-            api.post("/api/auth/login", headers={"X-NFM-Request": "1"}, json={"password": "test"})
+            api.post(
+                "/api/auth/login",
+                headers={"X-NFM-Request": "1"},
+                json={"password": "test"},
+            )
             system = api.get("/api/system/status").json()
             self.assertEqual(system["version"], api.app.version)
-            self.assertEqual(system["engine_versions"], {"gallery-dl": version("gallery-dl")})
+            self.assertEqual(
+                system["engine_versions"],
+                {
+                    "gallery-dl": version("gallery-dl"),
+                    "http-stream": version("requests"),
+                },
+            )
 
     def test_spa_public_files_and_api_boundary(self):
         (self.dist / "assets").mkdir(parents=True)

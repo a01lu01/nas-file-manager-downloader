@@ -21,12 +21,20 @@ export function TaskSource({ task, history = false }: { task: TaskSummary; histo
   return (
     <div className="tasks-path-cell">
       <div className="tasks-tag-row">
-        <SiteBadge site={task.site} />
+        {task.channel === 'files' ? (
+          <span className="tasks-mini-tag dl-source-host" title={task.source_host}>
+            {task.source_host}
+          </span>
+        ) : (
+          <SiteBadge site={task.site} />
+        )}
         <span className="tasks-mini-tag">{t(`kind.${task.kind}`)}</span>
         {task.kind === 'account' && (
           <span className="tasks-mini-tag">{t(`mode.${task.mode}`)}</span>
         )}
-        {task.auth === 'cookie' && <span className="tasks-mini-tag">{t('auth.cookie')}</span>}
+        {task.channel === 'gallery' && task.auth === 'cookie' && (
+          <span className="tasks-mini-tag">{t('auth.cookie')}</span>
+        )}
       </div>
       <div className="tasks-path-main" title={title}>
         {title}
@@ -50,6 +58,15 @@ export function TaskSource({ task, history = false }: { task: TaskSummary; histo
 
 export function SaveTarget({ task }: { task: TaskSummary }) {
   const { t } = useI18n();
+  if (task.channel === 'files')
+    return (
+      <div className="tasks-save-cell">
+        <code className="tasks-path-sub" title={task.target}>
+          files/{task.target}
+        </code>
+        <span className="muted">{task.plaintext ? 'HTTP' : 'HTTPS'}</span>
+      </div>
+    );
   const path = `galleries/${task.target}`;
   return (
     <div className="tasks-save-cell">

@@ -319,3 +319,68 @@ test('calendar bounds use the selected zone, inclusive days and exclusive minute
   assert.equal(rangeIssue(minute, today), 'invalid');
   assert.equal(rangeIssue({ ...minute, end: today + 'T09:01' }, today), null);
 });
+
+test('file tasks have no gallery fields and enforce safe resumable progress', async (t) => {
+  const row = { id: 'a', channel: 'files', kind: 'file', engine: 'http-stream', status: 'running',
+    counts: {}, items: [], paths: [], filename: 'file.zip', source_host: 'cdn.example.org',
+    plaintext: false, file_revision: 0, resume_support: 'supported', verification: 'pending',
+    written_bytes: 24, checkpoint_bytes: 20, total_bytes: 60, expected_sha256: null, sha256: null };
+  let data=row;
+  t.mock.method(globalThis, 'fetch', async (path) => {
+    if (path.startsWith('/api/tasks?')) {
+      const params=new URL(path,'https://local.invalid').searchParams;
+      assert.equal(params.get('channel'),'all');
+      assert.equal(params.get('engine'),'http-stream');
+      return json({total:1,items:[data],status_counts:{running:1},channel_status_counts:{files:{running:1}}});
+    }
+    return json(data);
+  });
+  const list = await api.listTasks({channel:'all',engine:'http-stream'});
+  assert.deepEqual(list.items[0],row);
+  assert.equal((await api.getTask('a')).source_host,row.source_host);
+  for (const bad of [{url:'private'},{checkpoint_bytes:25},{total_bytes:10},{sha256:'broken'},
+    {engine:'gallery-dl'},{verification:'ok'},{file_revision:-1},{resume_support:'yes'}]) {
+    data = {...row,...bad};
+    await assert.rejects(api.getTask('a'),{code:'invalid_response'});
+  }
+});
+
+test('file preflight, replay and confirmed restart use same-origin writes and reject incomplete receipts', async (t) => {
+  const url='https://cdn.example.org/archive?token=test-only';
+  const items=[{channel:'files',url,request_key:'key'}];
+  let complete=true;
+  const bodies=[];
+  t.mock.method(globalThis,'fetch',async (path,opts)=>{
+    assert.equal(opts.method,'POST');
+    assert.equal(opts.credentials,'same-origin');
+    assert.equal(opts.headers['X-NFM-Request'],'1');
+    const body=JSON.parse(opts.body);
+    if(path.endsWith('/restart-file')){
+      assert.equal(path,'/api/tasks/one/restart-file');
+      assert.deepEqual(body,{confirm:true,file_revision:1,url});
+      return json({id:'one',file_revision:complete?2:1});
+    }
+    bodies.push(body);
+    if(path==='/api/resolve')return json({results:[{row:1,channel:'files',status:'pending',target:'',source_host:'cdn.example.org'}]});
+    return json({batch_id:'batch',results:complete?[{row:1,task_id:'one',batch_id:'batch',status:'pending',replayed:true}]:[]});
+  });
+  assert.equal((await api.fileBatch(items,true)).results[0].status,'pending');
+  complete=false;
+  await assert.rejects(api.fileBatch(items,false),{code:'invalid_response'});
+  await assert.rejects(api.restartFile('one',1,url),{code:'invalid_response'});
+  complete=true;
+  assert.equal((await api.fileBatch(items,false)).results[0].task_id,'one');
+  assert.deepEqual(bodies,[{items},{items},{items}]);
+  assert.equal((await api.restartFile('one',1,url)).file_revision,2);
+});
+
+test('settings impact binds both channels to one revision',async t=>{
+  const impact={revision:4,channels:{files:{token:'a'.repeat(64),count:1},gallery:{token:'b'.repeat(64),count:2}}};
+  t.mock.method(globalThis,'fetch',async path=>{
+    assert.equal(path,'/api/settings/channel-impact');
+    return json(impact);
+  });
+  assert.deepEqual(await api.channelImpact(),impact);
+  delete impact.channels.files;
+  await assert.rejects(api.channelImpact(),{code:'invalid_response'});
+});

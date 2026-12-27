@@ -158,3 +158,27 @@ test('the same processed count drives text and percentage, unknown totals have n
     assert.doesNotMatch(unknown, /aria-valuenow|aria-valuetext|%/);
   }
 });
+
+test('direct transfers and scans have honest progress in all locales',async () => {
+  const {AddFilesModal}=await load('components/AddFilesModal.tsx');
+  const {TaskSource,SaveTarget}=await load('components/TaskCells.tsx');
+  const file={id:'task',kind:'file',channel:'files',plaintext:false,filename:'文档.zip',
+    target:'example',source_host:'cdn.example.org',status:'running',speed:200,written_bytes:24,total_bytes:60};
+  for(const {id} of LANGUAGES){
+    assert.ok(render(AddFilesModal,{},id).includes(translate(id,'file.paste')));
+    assert.ok(render(TaskSource,{task:file},id).includes(file.source_host));
+    assert.ok(render(SaveTarget,{task:file},id).includes('files/example'));
+    assert.match(render(TaskProgress,{task:file,live:true},id),/aria-valuenow="40"/);
+    assert.doesNotMatch(render(TaskProgress,{task:{...file,total_bytes:null}},id),/aria-valuenow|%/);
+    const scan=render(TaskProgress,{task:{channel:'gallery',phase:'scanning',scan_complete:false,pages:3,discovered_items:41}},id);
+    assert.ok(scan.includes(translate(id,'queue.scan',{pages:3,count:41})));
+    assert.doesNotMatch(scan,/%/);
+  }
+});
+
+test('task button follows enabled channels without adding an extra choice for one channel',()=>{
+  for(const [g,f,label] of [[true,false,'queue.addGallery'],[false,true,'file.add'],[true,true,'file.addTask'],[false,false,'queue.channelDisabledTitle']]){
+    const sys={channels:{gallery:{enabled:g},files:{enabled:f}},sites:[],cooldowns:{},download_limit_bps:0};
+    assert.ok(render(QueuePage,{systemStatus:sys,connected:true},'zh-CN').includes(translate('zh-CN',label)));
+  }
+});

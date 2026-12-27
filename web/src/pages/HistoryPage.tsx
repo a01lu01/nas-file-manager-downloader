@@ -13,7 +13,14 @@ import { DateRangeFields, TimezoneField } from '../components/DateRangeFields';
 import { emptyRange, rangeIssue } from '../utils/dateRange';
 import { Modal } from '../components/Modal';
 import { useI18n } from '../i18n';
-import type { AccountSource, SiteKey, TaskEntryInput, TaskStatus, TaskSummary } from '../types';
+import type {
+  ChannelFilter,
+  AccountSource,
+  SiteKey,
+  TaskEntryInput,
+  TaskStatus,
+  TaskSummary,
+} from '../types';
 import { formatShortTime, formatTimestamp } from '../utils/format';
 import { useForegroundPolling, useLatestRequest } from '../utils/polling';
 import { accountRange, accountUpdates } from '../utils/gallery';
@@ -29,6 +36,7 @@ type HistoryTab = 'tasks' | 'accounts';
 interface HistoryPageProps {
   initialBatchId?: string | null;
   galleryEnabled: boolean;
+  filesEnabled?: boolean;
   siteCounts?: Record<SiteKey, number>;
   onClearInitialBatch: () => void;
   onOpenDetail: (taskId: string) => void;
@@ -47,6 +55,7 @@ const ALL_STATUSES: TaskStatus[] = [
 export function HistoryPage({
   initialBatchId,
   galleryEnabled,
+  filesEnabled = false,
   siteCounts,
   onClearInitialBatch,
   onOpenDetail,
@@ -58,6 +67,7 @@ export function HistoryPage({
   const [keyword, setKeyword] = useState('');
   const [batchId, setBatchId] = useState(initialBatchId ?? '');
   const sites = useSites();
+  const [channel, setChannel] = useState<ChannelFilter>('all');
   const [site, setSite] = useState<SiteKey>('');
   const [status, setStatus] = useState<TaskStatus | ''>('');
   const [sinceDate, setSinceDate] = useState('');
@@ -111,6 +121,7 @@ export function HistoryPage({
         if (until) until.setDate(until.getDate() + 1);
         const resp = await api.listTasks(
           {
+            channel,
             keyword: keyword.trim() || undefined,
             batch_id: batchId.trim() || undefined,
             site: site || undefined,
@@ -140,11 +151,16 @@ export function HistoryPage({
   useEffect(() => {
     setTasks([]);
     void refresh();
-  }, [tab, refresh, batchId, keyword, page, pageSize, sinceDate, site, status, untilDate]);
+  }, [tab, refresh, channel, batchId, keyword, page, pageSize, sinceDate, site, status, untilDate]);
 
   useForegroundPolling(() => refresh(true), 30000, true);
 
-  const failedIds = tasks.filter((task) => task.status === 'failed').map((task) => task.id);
+  const failedIds = tasks
+    .filter(
+      (task) =>
+        task.status === 'failed' && (task.channel === 'files' ? filesEnabled : galleryEnabled)
+    )
+    .map((task) => task.id);
   const retryFailed = async () => {
     if (busy || !retryIds?.length) return;
     setBusy(true);
@@ -171,6 +187,7 @@ export function HistoryPage({
   const resetFilters = () => {
     setKeyword('');
     setBatchId('');
+    setChannel('all');
     setSite('');
     setStatus('');
     setSinceDate('');
@@ -411,8 +428,24 @@ export function HistoryPage({
               </label>
 
               <label className="tasks-filter-field">
+                <span>{t('file.channel')}</span>
+                <select
+                  value={channel}
+                  onChange={(e) => {
+                    setChannel(e.target.value as ChannelFilter);
+                    setSite('');
+                    setPage(1);
+                  }}
+                >
+                  <option value="all">{t('common.all')}</option>
+                  <option value="gallery">{t('file.gallery')}</option>
+                  <option value="files">{t('file.files')}</option>
+                </select>
+              </label>
+              <label className="tasks-filter-field">
                 <span>{t('history.filterSite')}</span>
                 <select
+                  disabled={channel === 'files'}
                   value={site}
                   onChange={(e) => {
                     setSite(e.target.value);
@@ -420,13 +453,18 @@ export function HistoryPage({
                   }}
                 >
                   <option value="">{t('common.all')}</option>
-                  {visibleSites(sites, [site, ...tasks.map((task) => task.site)], siteCounts).map(
-                    ({ key, label }) => (
-                      <option key={key} value={key}>
-                        {label}
-                      </option>
-                    )
-                  )}
+                  {visibleSites(
+                    sites,
+                    [
+                      site,
+                      ...tasks.flatMap((task) => (task.channel === 'gallery' ? [task.site] : [])),
+                    ],
+                    siteCounts
+                  ).map(({ key, label }) => (
+                    <option key={key} value={key}>
+                      {label}
+                    </option>
+                  ))}
                 </select>
               </label>
 
@@ -477,7 +515,7 @@ export function HistoryPage({
                   <button
                     type="button"
                     className="button"
-                    disabled={busy || !galleryEnabled || stale}
+                    disabled={busy || stale}
                     onClick={() => setRetryIds(failedIds)}
                   >
                     {t('history.retryPage', { count: failedIds.length })}
@@ -538,7 +576,10 @@ export function HistoryPage({
                               <button
                                 type="button"
                                 className="button"
-                                disabled={busy || !galleryEnabled}
+                                disabled={
+                                  busy ||
+                                  !(task.channel === 'files' ? filesEnabled : galleryEnabled)
+                                }
                                 onClick={() => void handleRetryTask(task.id)}
                               >
                                 <RotateCcw size={13} />

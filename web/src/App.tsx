@@ -1,14 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  Download,
-  History,
-  KeyRound,
-  Loader2,
-  LogOut,
-  Settings,
-} from 'lucide-react';
+import { Download, History, KeyRound, Loader2, LogOut, Settings } from 'lucide-react';
 import { applyTheme, initialTheme, type ThemeMode } from '../lib/theme.mjs';
 import { api, setUnauthorizedHandler } from './api/client';
+import { AddFilesModal } from './components/AddFilesModal';
+import { Modal } from './components/Modal';
 import { AddGalleryModal } from './components/AddGalleryModal';
 import { Brand } from './components/Brand';
 import { TaskDetailModal } from './components/TaskDetailModal';
@@ -76,7 +71,7 @@ export function App() {
   const [locked, setLocked] = useState(pendingLogout);
   const [loggingOut, setLoggingOut] = useState(false);
 
-  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [addModalOpen, setAddModalOpen] = useState<false | 'choose' | 'gallery' | 'files'>(false);
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
   const [historyBatchId, setHistoryBatchId] = useState<string | null>(null);
   const [queueRefreshTick, setQueueRefreshTick] = useState(0);
@@ -172,14 +167,17 @@ export function App() {
     if (!authenticated || page === 'queue') return;
     const controller = new AbortController();
     setSiteLoadFailed(false);
-    api.systemStatus(controller.signal).then((sys) => {
-      if (!controller.signal.aborted) setSystemStatus(sys);
-    }).catch(() => {
-      if (!controller.signal.aborted) {
-        setConnected(false);
-        setSiteLoadFailed(true);
-      }
-    });
+    api
+      .systemStatus(controller.signal)
+      .then((sys) => {
+        if (!controller.signal.aborted) setSystemStatus(sys);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setConnected(false);
+          setSiteLoadFailed(true);
+        }
+      });
     return () => controller.abort();
   }, [authenticated, page, siteRetry]);
 
@@ -205,175 +203,226 @@ export function App() {
     navigate('queue');
   };
 
+  const filesEnabled = !!systemStatus?.channels.files?.enabled;
   const galleryEnabled = systemStatus?.channels.gallery.enabled ?? false;
 
   return (
     <SiteContext.Provider value={systemStatus?.sites ?? []}>
-    <I18nContext.Provider value={i18nValue}>
-      {checkingAuth ? (
-        <div className="startup">
-          <Loader2 size={24} className="spin" aria-label={i18nValue.t('common.loading')} />
-        </div>
-      ) : locked ? (
-        <div className="login-page">
-          <section className="login-panel">
-            <Brand version={version} />
-            <p role="status">{i18nValue.t(loggingOut ? 'login.loggingOut' : 'login.logoutUnknown')}</p>
-            <button type="button" className="primary" disabled={loggingOut}
-              onClick={() => void handleLogout()}>
-              {i18nValue.t('login.retryLogout')}
-            </button>
-          </section>
-        </div>
-      ) : !authenticated ? (
-        <LoginPage
-          version={version}
-          theme={theme}
-          onToggleTheme={toggleTheme}
-          onAuthenticated={handleAuthenticated}
-        />
-      ) : (
-        <div className="app-shell">
-          <aside className="sidebar">
-            <Brand version={version} />
-            <nav className="main-nav" aria-label={i18nValue.t('nav.main')}>
+      <I18nContext.Provider value={i18nValue}>
+        {checkingAuth ? (
+          <div className="startup">
+            <Loader2 size={24} className="spin" aria-label={i18nValue.t('common.loading')} />
+          </div>
+        ) : locked ? (
+          <div className="login-page">
+            <section className="login-panel">
+              <Brand version={version} />
+              <p role="status">
+                {i18nValue.t(loggingOut ? 'login.loggingOut' : 'login.logoutUnknown')}
+              </p>
               <button
                 type="button"
-                className={page === 'queue' ? 'active' : undefined}
-                aria-current={page === 'queue' ? 'page' : undefined}
-                onClick={() => navigate('queue')}
+                className="primary"
+                disabled={loggingOut}
+                onClick={() => void handleLogout()}
               >
-                <Download size={19} aria-hidden="true" />
-                <span>{i18nValue.t('nav.queue')}</span>
+                {i18nValue.t('login.retryLogout')}
               </button>
-              <button
-                type="button"
-                className={page === 'history' ? 'active' : undefined}
-                aria-current={page === 'history' ? 'page' : undefined}
-                onClick={() => navigate('history')}
-              >
-                <History size={19} aria-hidden="true" />
-                <span>{i18nValue.t('nav.history')}</span>
-              </button>
-              <button
-                type="button"
-                className={page === 'credentials' ? 'active' : undefined}
-                aria-current={page === 'credentials' ? 'page' : undefined}
-                onClick={() => navigate('credentials')}
-              >
-                <KeyRound size={19} aria-hidden="true" />
-                <span>{i18nValue.t('nav.credentials')}</span>
-              </button>
-              <button
-                type="button"
-                className={page === 'settings' ? 'active' : undefined}
-                aria-current={page === 'settings' ? 'page' : undefined}
-                onClick={() => navigate('settings')}
-              >
-                <Settings size={19} aria-hidden="true" />
-                <span>{i18nValue.t('nav.settings')}</span>
-              </button>
-            </nav>
-
-            <div className="sidebar-footer">
-              <div className="sidebar-identity">
-                <span className="sidebar-identity-name">{i18nValue.t('app.admin')}</span>
+            </section>
+          </div>
+        ) : !authenticated ? (
+          <LoginPage
+            version={version}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            onAuthenticated={handleAuthenticated}
+          />
+        ) : (
+          <div className="app-shell">
+            <aside className="sidebar">
+              <Brand version={version} />
+              <nav className="main-nav" aria-label={i18nValue.t('nav.main')}>
                 <button
                   type="button"
-                  className="text-button"
-                  onClick={() => void handleLogout()}
+                  className={page === 'queue' ? 'active' : undefined}
+                  aria-current={page === 'queue' ? 'page' : undefined}
+                  onClick={() => navigate('queue')}
                 >
-                  <LogOut size={17} aria-hidden="true" />
-                  <span>{i18nValue.t('common.logout')}</span>
+                  <Download size={19} aria-hidden="true" />
+                  <span>{i18nValue.t('nav.queue')}</span>
                 </button>
-              </div>
-            </div>
-          </aside>
+                <button
+                  type="button"
+                  className={page === 'history' ? 'active' : undefined}
+                  aria-current={page === 'history' ? 'page' : undefined}
+                  onClick={() => navigate('history')}
+                >
+                  <History size={19} aria-hidden="true" />
+                  <span>{i18nValue.t('nav.history')}</span>
+                </button>
+                <button
+                  type="button"
+                  className={page === 'credentials' ? 'active' : undefined}
+                  aria-current={page === 'credentials' ? 'page' : undefined}
+                  onClick={() => navigate('credentials')}
+                >
+                  <KeyRound size={19} aria-hidden="true" />
+                  <span>{i18nValue.t('nav.credentials')}</span>
+                </button>
+                <button
+                  type="button"
+                  className={page === 'settings' ? 'active' : undefined}
+                  aria-current={page === 'settings' ? 'page' : undefined}
+                  onClick={() => navigate('settings')}
+                >
+                  <Settings size={19} aria-hidden="true" />
+                  <span>{i18nValue.t('nav.settings')}</span>
+                </button>
+              </nav>
 
-          <main className="workspace">
-            <div className="main-content">
-              {page !== 'queue' && siteLoadFailed ? (
-                <div className="dl-banner dl-banner-warn" role="alert">
-                  <span>{i18nValue.t('site.loadFailed')}</span>
-                  <button type="button" className="button" onClick={() => setSiteRetry((n) => n + 1)}>
-                    {i18nValue.t('common.refresh')}
+              <div className="sidebar-footer">
+                <div className="sidebar-identity">
+                  <span className="sidebar-identity-name">{i18nValue.t('app.admin')}</span>
+                  <button type="button" className="text-button" onClick={() => void handleLogout()}>
+                    <LogOut size={17} aria-hidden="true" />
+                    <span>{i18nValue.t('common.logout')}</span>
                   </button>
                 </div>
-              ) : null}
-              {page === 'queue' ? (
-                <QueuePage
-                  systemStatus={systemStatus}
-                  connected={connected}
-                  lastUpdated={lastUpdated}
-                  refreshTick={queueRefreshTick}
-                  onSystemStatusChange={(sys, isConn, ts) => {
-                    setSystemStatus(sys);
-                    if (sys) setVersion(sys.version);
-                    setConnected(isConn);
-                    setLastUpdated(ts);
-                  }}
-                  onOpenAddModal={() => setAddModalOpen(true)}
-                  onOpenDetail={(id) => setDetailTaskId(id)}
-                  onGoHistory={() => navigate('history')}
-                  onGoCredentials={() => navigate('credentials')}
-                  onGoSettings={() => navigate('settings')}
-                />
-              ) : null}
+              </div>
+            </aside>
 
-              {page === 'history' ? (
-                <HistoryPage
-                  initialBatchId={historyBatchId}
-                  galleryEnabled={galleryEnabled}
-                  siteCounts={systemStatus?.site_counts}
-                  onClearInitialBatch={() => setHistoryBatchId(null)}
-                  onOpenDetail={(id) => setDetailTaskId(id)}
-                />
-              ) : null}
-
-              {page === 'credentials' ? (
-                <CredentialsPage galleryEnabled={galleryEnabled} />
-              ) : null}
-
-              {page === 'settings' ? (
-                <SettingsPage
-                  systemStatus={systemStatus}
-                  theme={theme}
-                  onToggleTheme={toggleTheme}
-                  onSettingsSaved={(cfg, sys) => {
-                    if (sys) {
+            <main className="workspace">
+              <div className="main-content">
+                {page !== 'queue' && siteLoadFailed ? (
+                  <div className="dl-banner dl-banner-warn" role="alert">
+                    <span>{i18nValue.t('site.loadFailed')}</span>
+                    <button
+                      type="button"
+                      className="button"
+                      onClick={() => setSiteRetry((n) => n + 1)}
+                    >
+                      {i18nValue.t('common.refresh')}
+                    </button>
+                  </div>
+                ) : null}
+                {page === 'queue' ? (
+                  <QueuePage
+                    systemStatus={systemStatus}
+                    connected={connected}
+                    lastUpdated={lastUpdated}
+                    refreshTick={queueRefreshTick}
+                    onSystemStatusChange={(sys, isConn, ts) => {
                       setSystemStatus(sys);
-                      setVersion(sys.version);
-                    } else {
-                      setConnected(false);
-                      setSystemStatus((prev) => prev && ({
-                        ...prev, channels: { ...prev.channels, gallery: {
-                          ...prev.channels.gallery, ...cfg.channels.gallery,
-                        } },
-                      }));
+                      if (sys) setVersion(sys.version);
+                      setConnected(isConn);
+                      setLastUpdated(ts);
+                    }}
+                    onOpenAddModal={() =>
+                      setAddModalOpen(
+                        filesEnabled ? (galleryEnabled ? 'choose' : 'files') : 'gallery'
+                      )
                     }
-                  }}
-                />
-              ) : null}
-            </div>
-          </main>
+                    onOpenDetail={(id) => setDetailTaskId(id)}
+                    onGoHistory={() => navigate('history')}
+                    onGoCredentials={() => navigate('credentials')}
+                    onGoSettings={() => navigate('settings')}
+                  />
+                ) : null}
 
-          <AddGalleryModal
-            open={addModalOpen}
-            onClose={() => setAddModalOpen(false)}
-            onSubmitted={() => {
-              setQueueRefreshTick((n) => n + 1);
-            }}
-            onGoCredentials={() => navigate('credentials')}
-            onViewBatch={(batchId) => {
-              setHistoryBatchId(batchId);
-              navigate('history');
-            }}
-          />
+                {page === 'history' ? (
+                  <HistoryPage
+                    initialBatchId={historyBatchId}
+                    galleryEnabled={galleryEnabled}
+                    filesEnabled={filesEnabled}
+                    siteCounts={systemStatus?.site_counts}
+                    onClearInitialBatch={() => setHistoryBatchId(null)}
+                    onOpenDetail={(id) => setDetailTaskId(id)}
+                  />
+                ) : null}
 
-          <TaskDetailModal key={detailTaskId} taskId={detailTaskId} onClose={() => setDetailTaskId(null)} />
-        </div>
-      )}
-    </I18nContext.Provider>
+                {page === 'credentials' ? (
+                  <CredentialsPage galleryEnabled={galleryEnabled} />
+                ) : null}
+
+                {page === 'settings' ? (
+                  <SettingsPage
+                    systemStatus={systemStatus}
+                    theme={theme}
+                    onToggleTheme={toggleTheme}
+                    onSettingsSaved={(cfg, sys) => {
+                      if (sys) {
+                        setSystemStatus(sys);
+                        setVersion(sys.version);
+                      } else {
+                        setConnected(false);
+                        setSystemStatus(
+                          (prev) =>
+                            prev && {
+                              ...prev,
+                              channels: {
+                                ...prev.channels,
+                                files: { ...prev.channels.files, ...cfg.channels.files },
+                                gallery: {
+                                  ...prev.channels.gallery,
+                                  ...cfg.channels.gallery,
+                                },
+                              },
+                            }
+                        );
+                      }
+                    }}
+                  />
+                ) : null}
+              </div>
+            </main>
+
+            <Modal
+              open={addModalOpen === 'choose'}
+              title={i18nValue.t('file.addTask')}
+              onClose={() => setAddModalOpen(false)}
+            >
+              <div className="dl-channel-tools">
+                <button className="primary" onClick={() => setAddModalOpen('gallery')}>
+                  {i18nValue.t('queue.addGallery')}
+                </button>
+                <button className="button" onClick={() => setAddModalOpen('files')}>
+                  {i18nValue.t('file.add')}
+                </button>
+              </div>
+            </Modal>
+            {addModalOpen === 'files' && (
+              <AddFilesModal
+                onClose={() => setAddModalOpen(false)}
+                onSubmitted={() => setQueueRefreshTick((n) => n + 1)}
+                onViewBatch={(id) => {
+                  setAddModalOpen(false);
+                  setHistoryBatchId(id);
+                  navigate('history');
+                }}
+              />
+            )}
+            <AddGalleryModal
+              open={addModalOpen === 'gallery'}
+              onClose={() => setAddModalOpen(false)}
+              onSubmitted={() => {
+                setQueueRefreshTick((n) => n + 1);
+              }}
+              onGoCredentials={() => navigate('credentials')}
+              onViewBatch={(batchId) => {
+                setHistoryBatchId(batchId);
+                navigate('history');
+              }}
+            />
+
+            <TaskDetailModal
+              key={detailTaskId}
+              taskId={detailTaskId}
+              onRestart={() => setQueueRefreshTick((n) => n + 1)}
+              onClose={() => setDetailTaskId(null)}
+            />
+          </div>
+        )}
+      </I18nContext.Provider>
     </SiteContext.Provider>
   );
 }

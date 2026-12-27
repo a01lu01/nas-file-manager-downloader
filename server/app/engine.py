@@ -30,15 +30,29 @@ def public_sockets(event, args):
             address = ipaddress.ip_address(dest[0])
         except (TypeError, ValueError, IndexError):
             raise Fault("blocked_destination") from None
-        if address.version == 6 and address.ipv4_mapped:
-            address = address.ipv4_mapped
-        require(
-            address.is_global
-            and not address.is_multicast
-            and not address.is_reserved
-            and dest[1] == _connect_port.get(),
-            "blocked_destination",
-        )
+        public_address(address)
+        require(dest[1] == _connect_port.get(), "blocked_destination")
+
+
+def public_address(address):
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    require(
+        address.is_global
+        and not address.is_multicast
+        and not address.is_reserved
+        and not address.is_loopback
+        and not address.is_link_local,
+        "blocked_destination",
+    )
+
+
+def direct_send(adapter, request, port):
+    token = _connect_port.set(port)
+    try:
+        return adapter.send(request, stream=True, timeout=(10, 30), verify=True, proxies={})
+    finally:
+        _connect_port.reset(token)
 
 
 def check_url(site, url, media, *, initial=False):
@@ -59,7 +73,8 @@ def check_url(site, url, media, *, initial=False):
     if media:
         # Only an extractor-supplied first URL may be an authenticated gateway.
         require(
-            policy.allows_media(host) or (initial and host in policy.handoff), "blocked_destination"
+            policy.allows_media(host) or (initial and host in policy.handoff),
+            "blocked_destination",
         )
     else:
         require(host in policy.metadata, "blocked_destination")
@@ -73,6 +88,18 @@ def matches(domain, path, url):
         or domain.startswith(".")
         and (actual == domain[1:] or actual.endswith(domain))
     ) and (url.path == path or url.path.startswith(path if path.endswith("/") else path + "/"))
+
+
+def validate_media(site, response, prefix):
+    definition = sites.get(site)
+    if definition.validate_media:
+        definition.validate_media(response, prefix)
+    content = prefix.lstrip().lower()
+    require(
+        "text/html" not in response.headers.get("Content-Type", "").lower()
+        and not content.startswith((b"<html", b"<!doctype html", b"<head", b"<body")),
+        "unexpected_response",
+    )
 
 
 def recoverable(error):
@@ -122,11 +149,18 @@ class Adapter(requests.adapters.HTTPAdapter):
             request.method in ("GET", "POST") and (not self.media or request.method == "GET"),
             "blocked_request",
         )
-        self.job.before_request()
+        self.job.before_request(media=self.media)
         trusted = url.hostname in definition.transport.cookies
         if self.media or not trusted:
             # Redirects can rebuild cookies from the session jar and copy custom auth headers.
             for header in list(request.headers):
+                if (
+                    header.lower() == "authorization"
+                    and not self.media
+                    and url.hostname == definition.client_id_host
+                    and re.fullmatch(r"Client-ID [a-zA-Z0-9]{5,64}", request.headers[header])
+                ):
+                    continue
                 if header.lower() not in (
                     "accept",
                     "accept-encoding",
@@ -162,6 +196,12 @@ class Adapter(requests.adapters.HTTPAdapter):
             _connect_port.reset(token)
         try:
             authenticated = bool(trusted and self.jar and request.headers.get("Cookie"))
+            if (
+                url.hostname == definition.client_id_host
+                and response.status_code in (403, 429)
+                and response.headers.get("X-Ratelimit-ClientRemaining") == "0"
+            ):
+                raise Fault("quota_exceeded")
             status_error(response, authenticated)
             if (
                 authenticated
@@ -179,7 +219,8 @@ class Adapter(requests.adapters.HTTPAdapter):
             elif not self.media:
                 limit = 16 * 1024**2
                 require(
-                    int(response.headers.get("Content-Length", 0)) <= limit, "metadata_too_large"
+                    int(response.headers.get("Content-Length", 0)) <= limit,
+                    "metadata_too_large",
                 )
                 buf = bytearray()
                 for chunk in response.iter_content(65536):
@@ -305,9 +346,11 @@ class Gallery:
                         db.execute(
                             """UPDATE site_credentials SET last_verified=?
                                       WHERE site=? AND revision=? AND invalid=0""",
-                            (metadata.cookie_response_at, self.task["site"], self.task["revision"]),
+                            (
+                                metadata.cookie_response_at,
+                                self.task["site"],
+                                self.task["revision"],
+                            ),
                         )
         finally:
-            self.extractor = None
             extr.log.removeHandler(self.warnings)
-            self.media.close()

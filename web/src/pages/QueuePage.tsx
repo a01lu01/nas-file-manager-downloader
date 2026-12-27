@@ -16,7 +16,7 @@ import {
 import { SaveTarget, TaskSource, TaskTable } from '../components/TaskCells';
 import { Tabs } from '../components/Tabs';
 import { TaskProgress } from '../components/TaskProgress';
-import { siteName } from '../utils/sites';
+import { siteName, visibleSites } from '../utils/sites';
 import { boundedPage } from '../utils/requests';
 import { api, ApiError } from '../api/client';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -28,7 +28,14 @@ import {
   StatusBadge,
 } from '../components/Controls';
 import { useI18n } from '../i18n';
-import type { StatusCounts, SystemStatus, TaskAction, TaskStatus, TaskSummary } from '../types';
+import type {
+  ChannelFilter,
+  StatusCounts,
+  SystemStatus,
+  TaskAction,
+  TaskStatus,
+  TaskSummary,
+} from '../types';
 import {
   formatBytes,
   formatCountdown,
@@ -75,6 +82,8 @@ export function QueuePage({
   onGoSettings,
 }: QueuePageProps) {
   const { lang, t, tCode } = useI18n();
+  const [channel, setChannel] = useState<ChannelFilter>('all');
+  const [site, setSite] = useState('');
   const [filter, setFilter] = useState<QueueFilter>('all_active');
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
@@ -107,10 +116,19 @@ export function QueuePage({
       const [sys, activeResp, recentResp] = await Promise.all([
         api.systemStatus(signal),
         api.listTasks(
-          { status: statusParam, limit: pageSize, offset: (page - 1) * pageSize },
+          {
+            channel,
+            site: site || undefined,
+            status: statusParam,
+            limit: pageSize,
+            offset: (page - 1) * pageSize,
+          },
           signal
         ),
-        api.listTasks({ status: TERMINAL_STATUSES, limit: 4, offset: 0 }, signal),
+        api.listTasks(
+          { channel, site: site || undefined, status: TERMINAL_STATUSES, limit: 4, offset: 0 },
+          signal
+        ),
       ]);
       if (signal.aborted) return;
       const validPage = boundedPage(page, activeResp.total, pageSize);
@@ -119,7 +137,11 @@ export function QueuePage({
       const now = Date.now() / 1000;
       onSystemStatusChange(sys, true, now);
       setTasks(activeResp.items);
-      setCounts(activeResp.status_counts);
+      setCounts(
+        channel === 'all'
+          ? activeResp.status_counts
+          : (activeResp.channel_status_counts?.[channel] ?? activeResp.status_counts)
+      );
       setRecent(recentResp.items);
       setSelectedIds((prev) => {
         if (prev.size === 0) return prev;
@@ -148,7 +170,7 @@ export function QueuePage({
     setTasks([]);
     setSelectedIds(new Set());
     void fetchQueue(false);
-  }, [fetchQueue, filter, page, refreshTick]);
+  }, [fetchQueue, filter, channel, site, page, refreshTick]);
 
   const pollInterval = counts.running > 0 ? 2500 : 10000;
   useForegroundPolling(() => fetchQueue(true), pollInterval, true);
@@ -167,7 +189,15 @@ export function QueuePage({
   const galleryStatus = systemStatus?.channels.gallery;
   const galleryEnabled = galleryStatus?.enabled ?? false;
 
-  const togglePauseScope = async (scope: 'global' | 'gallery', paused: boolean) => {
+  const filesEnabled = !!systemStatus?.channels.files?.enabled;
+  const anyEnabled = galleryEnabled || filesEnabled;
+  const addLabel =
+    galleryEnabled && filesEnabled
+      ? t('file.addTask')
+      : filesEnabled
+        ? t('file.add')
+        : t('queue.addGallery');
+  const togglePauseScope = async (scope: 'global' | 'gallery' | 'files', paused: boolean) => {
     if (controlBusy) return;
     setControlBusy(true);
     setError(null);
@@ -275,7 +305,7 @@ export function QueuePage({
         </p>
       ) : null}
 
-      {systemStatus && !galleryEnabled ? (
+      {systemStatus && !anyEnabled ? (
         <div className="dl-banner dl-banner-warn" role="status">
           <div className="dl-banner-content">
             <AlertTriangle size={18} aria-hidden="true" />
@@ -368,8 +398,8 @@ export function QueuePage({
             <span className="dl-metric-item">
               <span>{t('queue.effectiveLimit')}</span>
               <strong>
-                {galleryStatus
-                  ? formatLimitBps(galleryStatus.effective_limit_bps, t('common.unlimited'))
+                {systemStatus
+                  ? formatLimitBps(systemStatus.download_limit_bps, t('common.unlimited'))
                   : '—'}
               </strong>
             </span>
@@ -386,13 +416,13 @@ export function QueuePage({
             type="button"
             className="primary"
             onClick={onOpenAddModal}
-            disabled={!galleryEnabled}
-            title={!galleryEnabled ? t('queue.channelDisabledTitle') : undefined}
+            disabled={!anyEnabled}
+            title={!anyEnabled ? t('queue.channelDisabledTitle') : undefined}
           >
             <Plus size={15} aria-hidden="true" />
-            <span>{t('queue.addGallery')}</span>
+            <span>{addLabel}</span>
           </button>
-          {galleryEnabled ? (
+          {anyEnabled ? (
             <button
               type="button"
               className="button"
@@ -407,6 +437,71 @@ export function QueuePage({
         </div>
       </section>
 
+      <div className="dl-channel-tools">
+        <label className="tasks-filter-field">
+          <span>{t('file.channel')}</span>
+          <select
+            value={channel}
+            onChange={(e) => {
+              setChannel(e.target.value as ChannelFilter);
+              setSite('');
+              setPage(1);
+            }}
+          >
+            <option value="all">{t('common.all')}</option>
+            <option value="gallery">{t('file.gallery')}</option>
+            <option value="files">{t('file.files')}</option>
+          </select>
+        </label>
+        {channel !== 'files' && (
+          <label className="tasks-filter-field">
+            <span>{t('history.filterSite')}</span>
+            <select
+              value={site}
+              onChange={(e) => {
+                setSite(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">{t('common.all')}</option>
+              {visibleSites(systemStatus?.sites ?? [], [site], systemStatus?.site_counts).map(
+                (s) => (
+                  <option key={s.key} value={s.key}>
+                    {s.label}
+                  </option>
+                )
+              )}
+            </select>
+          </label>
+        )}
+        {(['gallery', 'files'] as const).map((key) => {
+          const ch = systemStatus?.channels[key];
+          return ch?.enabled ? (
+            <button
+              type="button"
+              className="button"
+              disabled={controlBusy}
+              key={key}
+              onClick={() => void togglePauseScope(key, !ch.paused)}
+            >
+              {ch.paused ? <Play size={14} /> : <Pause size={14} />}
+              {t(
+                key === 'files'
+                  ? ch.paused
+                    ? 'file.resume'
+                    : 'file.pause'
+                  : ch.paused
+                    ? 'queue.galleryResume'
+                    : 'queue.galleryPause'
+              )}
+              <span>
+                {ch.running ?? 0}/{ch.concurrency ?? 1} ·{' '}
+                {formatSpeedBytesPerSec(ch.bytes_per_second)}
+              </span>
+            </button>
+          ) : null;
+        })}
+      </div>
       <Tabs<QueueFilter>
         label={t('queue.colStatus')}
         value={filter}
@@ -483,14 +578,12 @@ export function QueuePage({
           ) : tasks.length === 0 ? (
             <Empty
               title={filter === 'all_active' ? t('queue.emptyActive') : t('queue.emptyFiltered')}
-              hint={
-                filter === 'all_active' && galleryEnabled ? t('queue.emptyActiveHint') : undefined
-              }
+              hint={filter === 'all_active' && anyEnabled ? t('queue.emptyActiveHint') : undefined}
               action={
-                filter === 'all_active' && galleryEnabled ? (
+                filter === 'all_active' && anyEnabled ? (
                   <button type="button" className="primary" onClick={onOpenAddModal}>
                     <Plus size={15} />
-                    {t('queue.addGallery')}
+                    {addLabel}
                   </button>
                 ) : undefined
               }
@@ -583,7 +676,7 @@ export function QueuePage({
                             <button
                               type="button"
                               className="button"
-                              disabled={isBusy || !galleryEnabled}
+                              disabled={isBusy || !systemStatus?.channels[task.channel]?.enabled}
                               onClick={() => void runTaskAction(task.id, 'resume')}
                             >
                               {t('queue.actionResume')}
@@ -707,7 +800,7 @@ export function QueuePage({
                           <button
                             type="button"
                             className="button"
-                            disabled={isBusy || !galleryEnabled}
+                            disabled={isBusy || !systemStatus?.channels[task.channel]?.enabled}
                             onClick={() => void runTaskAction(task.id, 'retry')}
                           >
                             {t('queue.actionRetry')}

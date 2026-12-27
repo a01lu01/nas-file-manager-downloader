@@ -17,13 +17,7 @@ export type TaskMode = 'all' | 'range' | 'incremental';
 export type AuthMode = 'public' | 'cookie';
 export type TaskKind = 'project' | 'album' | 'post' | 'account';
 export type TaskStatus =
-  | 'running'
-  | 'pending'
-  | 'cooling_down'
-  | 'paused'
-  | 'completed'
-  | 'failed'
-  | 'cancelled';
+  'running' | 'pending' | 'cooling_down' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
 export type TaskAction = 'pause' | 'resume' | 'cancel' | 'retry';
 
@@ -37,11 +31,25 @@ export interface ChannelConfig {
   download_limit_bps: number;
 }
 
+export type Channel = 'gallery' | 'files';
+export type ChannelFilter = Channel | 'all';
+export interface FileChannel extends ChannelConfig {
+  concurrency: number;
+  allow_http: boolean;
+  default_target_subdir: string;
+}
+export interface ChannelImpact {
+  revision: number;
+  channels: Record<Channel, { count: number; token: string }>;
+}
+
 export interface SettingsData {
+  revision?: number;
+  confirmations?: Partial<Record<Channel, string>>;
   channels: {
     gallery: ChannelConfig;
     video: ChannelConfig;
-    files: ChannelConfig;
+    files: FileChannel;
     bt: ChannelConfig;
   };
   download_limit_bps: number;
@@ -55,6 +63,8 @@ export interface SettingsData {
 }
 
 export interface ChannelRuntimeStatus extends ChannelConfig {
+  concurrency: number;
+  running: number;
   available: boolean;
   paused: boolean;
   effective_limit_bps: number;
@@ -90,11 +100,26 @@ export interface TaskCounts {
   verified?: number;
 }
 
-export interface TaskSummary {
+interface TaskCommon {
   id: string;
   batch_id: string;
   created: number;
   updated: number;
+  target: string;
+  status: TaskStatus;
+  phase: string;
+  reason: string | null;
+  retries: number;
+  next_run: number;
+  speed: number;
+  received: number;
+  counts: TaskCounts;
+  paths: string[];
+}
+
+export interface GallerySummary extends TaskCommon {
+  channel: 'gallery';
+  engine: 'gallery-dl';
   site: SiteKey;
   url: string;
   kind: TaskKind;
@@ -104,22 +129,54 @@ export interface TaskSummary {
   end: number | null;
   auth: AuthMode;
   account_id: number | null;
-  target: string;
   output: OutputFormat;
-  status: TaskStatus;
-  phase: string;
-  reason: string | null;
-  retries: number;
-  next_run: number;
-  pages: number;
-  speed: number;
-  received: number;
-  channel: 'gallery';
-  engine: 'gallery-dl';
   media: MediaKind[];
+  pages: number;
   expected_items?: number | null;
-  counts: TaskCounts;
-  paths: string[];
+  scan_complete?: boolean;
+  discovered_items?: number;
+  excluded?: Record<string, number>;
+}
+
+export interface FileSummary extends TaskCommon {
+  channel: 'files';
+  engine: 'http-stream';
+  kind: 'file';
+  source_host: string;
+  filename: string | null;
+  plaintext: boolean;
+  written_bytes: number;
+  checkpoint_bytes: number;
+  total_bytes: number | null;
+  resume_support: 'unknown' | 'supported' | 'unsupported';
+  verification: 'pending' | 'matched' | 'calculated' | 'mismatch';
+  expected_sha256: string | null;
+  sha256: string | null;
+  file_revision: number;
+}
+
+export type TaskSummary = GallerySummary | FileSummary;
+
+export interface FileInput {
+  channel: 'files';
+  request_key: string;
+  url: string;
+  target_subdir?: string;
+  filename?: string;
+  expected_sha256?: string;
+}
+
+export interface FileResult {
+  row: number;
+  source_host?: string;
+  target?: string;
+  channel?: 'files';
+  plaintext?: boolean;
+  status?: TaskStatus;
+  error?: string;
+  task_id?: string;
+  batch_id?: string;
+  replayed?: boolean;
 }
 
 export interface TaskItemDetail {
@@ -135,9 +192,9 @@ export interface TaskItemDetail {
   retries: number;
 }
 
-export interface TaskDetail extends TaskSummary {
+export type TaskDetail = TaskSummary & {
   items: TaskItemDetail[];
-}
+};
 
 export interface TaskEventLog {
   id: number;
@@ -151,6 +208,7 @@ export type StatusCounts = Record<TaskStatus, number>;
 export interface TaskListResponse {
   total: number;
   status_counts: StatusCounts;
+  channel_status_counts: Record<Channel, StatusCounts>;
   items: TaskSummary[];
 }
 
@@ -179,6 +237,7 @@ export interface SubmitRowResult {
   end?: number | null;
   target?: string;
   output?: OutputFormat;
+  notice?: 'whole_post' | 'images_only';
   channel?: 'gallery';
   media?: MediaKind[];
   status?: TaskStatus;

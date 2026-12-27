@@ -37,8 +37,9 @@ def safe(store, relative, mkdir=False):
         raise Fault("low_space" if exc.errno == errno.ENOSPC else "volume_unavailable") from None
 
 
-def check_disk(store, cfg, target="", needed=0):
-    safe(store, Path("galleries") / target)
+def check_disk(store, cfg, target="", needed=0, channel="gallery"):
+    dest = safe(store, Path("files" if channel == "files" else "galleries") / target)
+    require(not dest.exists() or dest.is_dir(), "invalid_directory")
     safe(store, ".staging")
     try:
         free = shutil.disk_usage(store.root).free
@@ -52,7 +53,7 @@ def intact(path, size, checksum):
     return (
         not path.is_symlink()
         and path.is_file()
-        and size > 0
+        and size >= 0
         and path.stat().st_size == size
         and sha256_file(path) == checksum
     )
@@ -122,7 +123,8 @@ def stage(store, tid, part):
 
 def artifact(store, tid, part, output):
     return safe(
-        store, Path(".staging") / tid / (part if output == "folder" else part + "." + output)
+        store,
+        Path(".staging") / tid / (part if output == "folder" else part + "." + output),
     )
 
 
@@ -184,6 +186,11 @@ def matches(path, manifest):
 
 
 def confirm(db, task, part, relative, manifest):
+    if task["kind"] == "file":
+        db.execute(
+            "UPDATE file_transfers SET filename=? WHERE task=?",
+            (Path(relative).name, task["id"]),
+        )
     for row in manifest["files"]:
         single = "stage_part" in manifest
         db.execute(
@@ -202,7 +209,10 @@ def confirm(db, task, part, relative, manifest):
                     row["size"],
                 ),
             )
-    db.execute("UPDATE publications SET state='done' WHERE task=? AND part=?", (task["id"], part))
+    db.execute(
+        "UPDATE publications SET state='done' WHERE task=? AND part=?",
+        (task["id"], part),
+    )
     event(db, task["id"], "published", part)
 
 
@@ -247,7 +257,11 @@ def publish_media(job, item, part):
     require(row, "check_publication")
     source = safe(job.store, artifact(job.store, job.tid, part, "folder") / row["name"])
     require(intact(source, row["size"], row["hash"]), "source_changed")
-    parent = safe(job.store, Path("galleries") / task["target"] / task["site"] / job.dir_name, True)
+    parent = safe(
+        job.store,
+        Path("galleries") / task["target"] / task["site"] / job.dir_name,
+        True,
+    )
     media_id = numeric(item.key.removeprefix(part + "_"))
     name = f"{item.day}_{part}_{item.ordinal:02d}_{media_id}"
     manifest = {"files": [dict(row)], "author": job.author, "stage_part": part}
@@ -278,7 +292,10 @@ def publish(job, part, title):
             sum(r["size"] for r in items) if output != "folder" else 0,
         )
     folder = stage(store, tid, part)
-    require({p.name for p in folder.iterdir()} == {r["name"] for r in items}, "source_changed")
+    require(
+        {p.name for p in folder.iterdir()} == {r["name"] for r in items},
+        "source_changed",
+    )
     for row in items:
         require(intact(folder / row["name"], row["size"], row["hash"]), "source_changed")
     base = Path("galleries") / task["target"] / task["site"]
@@ -289,7 +306,9 @@ def publish(job, part, title):
     manifest = {"files": items, "author": None}
     if output != "folder":
         job.phase("packing")
+        job.budget.reserve(sum(r["size"] + 512 for r in items) + 128)
         pack(job, folder, source, items)
+        job.budget.reserve(0)
         manifest["archive"] = [source.stat().st_size, sha256_file(source)]
         suffix = "." + output
     publish_exclusive(job, part, source, parent, name, suffix, manifest)
@@ -320,7 +339,7 @@ def publish_exclusive(job, part, source, parent, name, suffix, manifest):
             require(recorded.rowcount, "check_publication")
         try:
             with job.tx() as db:
-                check_disk(store, settings(db), task["target"])
+                check_disk(store, settings(db), task["target"], channel=task["channel"])
                 safe(store, rel)
                 rename_exclusive(source, path)
                 confirm(db, task, part, rel, manifest)
