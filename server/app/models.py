@@ -91,7 +91,7 @@ class Entry(Model):
     end: str | None = None
     timezone: str = "Asia/Shanghai"
     media: list[Media] | None = Field(None, min_length=1, max_length=3)
-    auth: Literal["public", "cookie"] | None = None
+    auth: Literal["public", "cookie", "auto"] | None = None
     target_subdir: str | None = None
     output_format: Output | None = None
 

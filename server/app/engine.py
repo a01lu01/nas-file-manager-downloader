@@ -75,6 +75,11 @@ def matches(domain, path, url):
     ) and (url.path == path or url.path.startswith(path if path.endswith("/") else path + "/"))
 
 
+def recoverable(error):
+    # Never immediately retry a server-imposed wait, even on a 503 response.
+    return error.code in ("network", "not_found") and not error.wait
+
+
 def status_error(response, authenticated):
     code = response.status_code
     if code == 429 or 500 <= code < 600:
@@ -145,7 +150,7 @@ class Adapter(requests.adapters.HTTPAdapter):
                 request.headers["Cookie"] = "; ".join(f"{n}={v}" for n, v in pairs)
             if definition.csrf_cookie not in names:
                 request.headers.pop("X-Csrf-Token", None)
-        options.update(timeout=(10, 30), verify=True, proxies={})
+        options.update(timeout=(10, 20 if self.media else 30), verify=True, proxies={})
         token = _connect_port.set(url.port or 443)
         try:
             response = super().send(request, **options)
@@ -210,12 +215,23 @@ class Gallery:
         self.media.trust_env = False
         self.media.headers["User-Agent"] = util.USERAGENT_FIREFOX
         self.definition = sites.get(self.task["site"])
+        self.extractor = None
         gate_jar = jar if self.definition.transport.handoff else []
         self.media_adapter = Adapter(job, gate_jar, True)
         self.media.mount("https://", self.media_adapter)
         self.media.adapters.pop("http://")
 
+    def refresh_item(self, item):
+        refresh = self.definition.refresh_item
+        if refresh is None:
+            return ()
+        urls = refresh(self.extractor, item)
+        for url in urls:
+            check_url(self.task["site"], url, True, initial=True)
+        return urls
+
     def open(self, item):
+        last = Fault("not_found")
         for url in item.urls:
             check_url(self.task["site"], url, True, initial=True)
             try:
@@ -223,9 +239,11 @@ class Gallery:
                 self.media_adapter.first_hop = True
                 return self.media.get(url, stream=True, headers={"Accept-Encoding": "identity"})
             except Fault as exc:
-                if exc.code != "not_found":
+                if not recoverable(exc):
                     raise
-        raise Fault("not_found")
+                if exc.code == "network":
+                    last = exc
+        raise last
 
     def __iter__(self):
         site = self.definition
@@ -278,6 +296,7 @@ class Gallery:
                 if site.prepare_session:
                     site.prepare_session(session, self.jar)
                 extr.initialize()
+                self.extractor = extr
                 yield from site.extract(self, extr)
                 require(not self.warnings.failed, "incomplete_scan")
                 # A local file check, an anonymous response or a login page is not evidence.
@@ -289,5 +308,6 @@ class Gallery:
                             (metadata.cookie_response_at, self.task["site"], self.task["revision"]),
                         )
         finally:
+            self.extractor = None
             extr.log.removeHandler(self.warnings)
             self.media.close()

@@ -21,7 +21,7 @@ def gallery_impact(db):
     return db.execute(f"SELECT count(*) FROM tasks WHERE {CONTROLLED}").fetchone()[0]
 
 
-def normalize(db, entry, cfg):
+def normalize(db, entry, cfg, store, usable):
     source = None
     if entry.account_id:
         source = db.execute(
@@ -52,12 +52,23 @@ def normalize(db, entry, cfg):
         require(source and source["checked"] is not None, "full_scan_required")
         start = source["checked"]
     needs_auth = kind in definition.cookie_required
-    auth = entry.auth or ("cookie" if needs_auth else "public")
+    automatic = entry.auth in (None, "auto")
+    cred = None
+    if entry.auth != "public" and definition.transport.cookies:
+        cred = credentials.get(db, site)
+        if cred and cred["invalid"]:
+            cred = None
+        if cred:
+            # Cache a boolean only, scoped to this one preflight/submission transaction.
+            if site not in usable:
+                usable[site] = credentials.usable(store, definition, cred["revision"])
+            if not usable[site]:
+                cred = None
+    auth = entry.auth
+    if automatic:
+        auth = "cookie" if needs_auth or cred else "public"
     require(auth == "cookie" or not needs_auth, "cookie_required")
     require(auth == "public" or definition.transport.cookies, "cookie_unsupported")
-    cred = credentials.get(db, site) if auth == "cookie" else None
-    if cred and cred["invalid"]:
-        cred = None
     if source and cred:
         require(cred["scope"] == source["scope"], "different_identity")
     output = entry.output_format or ("folder" if kind == "account" else cfg.output_format)
@@ -89,6 +100,7 @@ def submit(store, rows, preview=False):
     require(1 <= len(rows) <= 100, "batch_size")
     results = []
     seen = set()
+    usable = {}
     batch = uuid.uuid4().hex
     created = False
     with store.connection(not preview) as db:
@@ -115,7 +127,7 @@ def submit(store, rows, preview=False):
                             replayed=True,
                         )
                         continue
-                data = normalize(db, entry, cfg)
+                data = normalize(db, entry, cfg, store, usable)
                 answer.update(
                     {
                         k: data[k]

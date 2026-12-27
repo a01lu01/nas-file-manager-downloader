@@ -109,6 +109,43 @@ class SiteTransport(unittest.TestCase):
         with self.assertRaises(Fault):
             engine.public_sockets("socket.connect", (None, ("8.8.8.8", 8443)))
 
+    def test_open_switches_sources_only_on_recoverable_errors(self):
+        item = engine.MediaFile("1", "gallery", "", 0, "photo", 1, (GATE, CDN))
+        for error in (requests.Timeout(), 404, 503, 401, 403, 429, 502):
+
+            def send(adapter, request, error=error, **kwargs):
+                if request.url == CDN:
+                    self.assertNotIn("Cookie", request.headers)
+                    return reply(request)
+                if isinstance(error, Exception):
+                    raise error
+                response = reply(request, error)
+                if error == 502:
+                    response.headers["Retry-After"] = "300"
+                return response
+
+            with (
+                self.subTest(error=error),
+                patch.object(
+                    requests.adapters.HTTPAdapter, "send", autospec=True, side_effect=send
+                ) as transport,
+            ):
+                if error in (401, 403, 429, 502):
+                    with self.assertRaises(Fault):
+                        self.gallery.open(item)
+                    self.assertEqual(transport.call_count, 1)
+                else:
+                    self.gallery.open(item).close()
+                    self.assertEqual(transport.call_count, 2)
+
+    def test_refresh_does_not_expand_media_scope(self):
+        item = engine.MediaFile("1", "gallery", "", 0, "photo", 1, (GATE,))
+        self.gallery.definition = replace(
+            FIXTURE, refresh_item=lambda extr, media: (CDN, "https://untrusted.example/file")
+        )
+        with self.assertRaisesRegex(Fault, "blocked_destination"):
+            self.gallery.refresh_item(item)
+
     def test_redirect_cannot_reenter_gate_or_escape_site(self):
         for target in (
             GATE,

@@ -7,7 +7,9 @@ import os
 import shutil
 import sys
 import time
+from collections import deque
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import requests
@@ -18,6 +20,35 @@ from .db import Store, event, settings, task_row, transition
 from .integrity import sha256_file
 from .models import Fault, require
 from .queue import failure
+
+
+class SpeedWindow:
+    """Bound memory to one sample per second of actual network reads."""
+
+    SECONDS = 20
+    MIN_RATE = 16 * 1024
+
+    def __init__(self):
+        self.elapsed = 0.0
+        self.total = 0
+        self.samples = deque([(0.0, 0)])
+
+    def observe(self, duration, amount, limit):
+        self.elapsed += duration
+        self.total += amount
+        if 0 < limit <= self.MIN_RATE * 8 * 2:
+            # A low cap, including a live change, must not trigger a source switch.
+            self.samples.clear()
+            self.samples.append((self.elapsed, self.total))
+            return
+        if self.elapsed - self.samples[-1][0] >= 1:
+            self.samples.append((self.elapsed, self.total))
+        while len(self.samples) > 1 and self.samples[1][0] <= self.elapsed - self.SECONDS:
+            self.samples.popleft()
+        start, before = self.samples[0]
+        elapsed = self.elapsed - start
+        if elapsed >= self.SECONDS:
+            require(self.total - before >= self.MIN_RATE * elapsed, "network")
 
 
 class Job:
@@ -35,7 +66,7 @@ class Job:
         self.author = None
         self.cursor = None
         self.page_no = 0
-        self.current_part = None
+        self.dir_name = None
 
     @contextmanager
     def tx(self, write=True):
@@ -47,11 +78,18 @@ class Job:
         with self.tx() as db:
             db.execute("UPDATE tasks SET phase=?,speed=0 WHERE id=?", (phase, self.tid))
 
+    def expect_items(self, count):
+        # Report file counts only. Timeline and album page totals are not file counts.
+        if self.task["kind"] == "account" or count is None:
+            return
+        require(type(count) is int and 0 < count < 2**63, "incomplete_scan")
+        if self.task["expected_items"] != count:
+            with self.tx() as db:
+                db.execute("UPDATE tasks SET expected_items=? WHERE id=?", (count, self.tid))
+            self.task["expected_items"] = count
+
     def page(self, cursor):
-        # A checkpoint never steps over a partly saved post.
-        if self.current_part and self.task["kind"] == "account":
-            storage.publish(self, self.current_part, self.current_part, self.author)
-            self.current_part = None
+        # Account files are already published before the extractor advances the cursor.
         self.page_no += 1
         with self.tx() as db:
             db.execute(
@@ -159,7 +197,96 @@ class Job:
                 (source["id"], source["generation"], self.tid),
             )
             t.update(account_id=source["id"], generation=source["generation"])
+            self.dir_name = storage.bind_directory(db, t, author)
             self.author = author
+
+    def transfer(self, response, temp):
+        require(
+            response.status_code == 200
+            and response.headers.get("Content-Encoding", "identity") == "identity",
+            "unexpected_response",
+        )
+        try:
+            length = response.headers.get("Content-Length")
+            size = int(length) if length is not None else None
+        except ValueError:
+            raise Fault("unexpected_response") from None
+        require(size is None or size >= 0, "unexpected_response")
+        storage.check_disk(self.store, self.cfg, self.task["target"], size or 0)
+        self.sample = time.monotonic()
+        window = SpeedWindow()
+        # urllib3.read(n) can wait for all n bytes despite a trickling socket.
+        read = getattr(response.raw, "read1", None) or response.raw.read
+        with temp.open("wb") as file:
+            while True:
+                start = time.monotonic()
+                rate = self.cfg.limit
+                try:
+                    chunk = read(max(1, min(65536, rate // 32)) if rate else 65536)
+                except (ConnectionError, TimeoutError):
+                    raise Fault("network") from None
+                if not chunk:
+                    break
+                self.received += len(chunk)
+                window.observe(time.monotonic() - start, len(chunk), rate)
+                self.pace(len(chunk), start)
+                if (
+                    file.tell() // (4 * 1024 * 1024)
+                    != (file.tell() + len(chunk)) // (4 * 1024 * 1024)
+                    or not size
+                    and not file.tell()
+                ):
+                    storage.check_disk(self.store, self.cfg, self.task["target"], len(chunk))
+                file.write(chunk)
+                self.progress()
+            require(file.tell() and (size is None or size == file.tell()), "network")
+            file.flush()
+            os.fsync(file.fileno())
+
+    def retry_item(self, item, error):
+        # Inline attempts and scheduler retries share the persisted per-item budget.
+        # Leave a delayed attempt for a transient outage.
+        with self.tx() as db:
+            self.cfg = settings(db)
+            limit = self.cfg.max_auto_retries - int(error.code == "network")
+            changed = db.execute(
+                """UPDATE task_items SET retries=retries+1
+                   WHERE task=? AND item=? AND retries<?""",
+                (self.tid, item.key, limit),
+            ).rowcount
+            if changed:
+                event(db, self.tid, error.code, item.key)
+            return bool(changed)
+
+    def download(self, gallery, item, temp):
+        remaining = deque(dict.fromkeys(item.urls))
+        require(remaining, "not_found")
+        network = None
+        max_inline_retries = 3
+        for attempt in range(max_inline_retries + 1):
+            try:
+                # Own the choice across both connection and body failures. A single
+                # candidate prevents multiplying the budget in Gallery.open().
+                candidate = replace(item, urls=(remaining.popleft(),))
+                with gallery.open(candidate) as response:
+                    self.transfer(response, temp)
+                self.progress(True)
+                return
+            except Exception as exc:
+                temp.unlink(missing_ok=True)
+                error = classify(exc)
+                if not engine.recoverable(error):
+                    raise
+                self.progress(True)
+                if error.code == "network":
+                    network = error
+                error = network or error
+                if attempt == max_inline_retries or not self.retry_item(item, error):
+                    raise error from None
+                if not remaining:
+                    refresh = getattr(gallery, "refresh_item", None)
+                    fresh = refresh(item) if refresh else ()
+                    remaining.extend(dict.fromkeys(fresh or item.urls))
 
     def fetch(self, gallery, item, part):
         folder = storage.stage(self.store, self.tid, part)
@@ -168,38 +295,8 @@ class Job:
         if delay > 0:
             time.sleep(delay)
         self.phase("downloading")
-        with gallery.open(item) as response:
-            require(
-                response.status_code == 200
-                and response.headers.get("Content-Encoding", "identity") == "identity",
-                "unexpected_response",
-            )
-            size = int(response.headers.get("Content-Length", 0))
-            storage.check_disk(self.store, self.cfg, self.task["target"], max(0, size))
-            self.sample = time.monotonic()
-            with temp.open("wb") as file:
-                while True:
-                    start = time.monotonic()
-                    rate = self.cfg.limit
-                    chunk = response.raw.read(max(1, min(65536, rate // 32)) if rate else 65536)
-                    if not chunk:
-                        break
-                    self.received += len(chunk)
-                    self.pace(len(chunk), start)
-                    if (
-                        file.tell() // (4 * 1024 * 1024)
-                        != (file.tell() + len(chunk)) // (4 * 1024 * 1024)
-                        or not size
-                        and not file.tell()
-                    ):
-                        storage.check_disk(self.store, self.cfg, self.task["target"], len(chunk))
-                    file.write(chunk)
-                    self.progress()
-                file.flush()
-                os.fsync(file.fileno())
-            self.progress(True)
+        self.download(gallery, item, temp)
         self.last_item = time.monotonic()
-        require(temp.stat().st_size and (not size or size == temp.stat().st_size), "network")
         self.phase("verifying")
         suffix = storage.check_media(temp, item.kind)
         checksum = sha256_file(temp)
@@ -264,6 +361,8 @@ class Job:
                 self.store, storage.stage(self.store, self.tid, part) / previous["name"]
             )
             if storage.intact(path, previous["size"], previous["hash"]):
+                if self.author:
+                    storage.publish_media(self, item, part)
                 return
             path.unlink(missing_ok=True)
         try:
@@ -277,6 +376,8 @@ class Job:
                 )
                 event(db, self.tid, code, item.key)
             raise
+        if self.author:
+            storage.publish_media(self, item, part)
 
     def finish(self):
         t = self.task
@@ -332,13 +433,9 @@ class Job:
                     t["start"] is not None and item.published < t["start"]
                 ):
                     continue
-                if self.current_part and self.current_part != item.post:
-                    storage.publish(self, self.current_part, self.current_part, self.author)
-                    self.current_part = None
             if item.kind not in selected:
                 continue
             part = engine.numeric(item.post) if account else "gallery"
-            self.current_part = part
             self.process(gallery, item, part)
         require(gallery.completed, "incomplete_scan")
         if account:
@@ -353,19 +450,20 @@ class Job:
                 ),
                 "source_changed",
             )
-        if self.current_part:
-            storage.publish(
-                self,
-                self.current_part,
-                self.current_part if account else gallery.title,
-                self.author,
-            )
+        if not account:
+            require(t["expected_items"] in (None, len(self.visited)), "incomplete_scan")
+            self.expect_items(len(self.visited))
+            storage.publish(self, "gallery", gallery.title)
         self.finish()
 
 
 def classify(exc):
     if isinstance(exc, Fault):
         return exc
+    if isinstance(
+        exc, (requests.exceptions.SSLError, requests.packages.urllib3.exceptions.SSLError)
+    ):
+        return Fault("tls_error")
     if isinstance(
         exc,
         (

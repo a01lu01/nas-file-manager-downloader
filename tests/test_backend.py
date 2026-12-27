@@ -17,14 +17,14 @@ from unittest.mock import patch
 
 import requests
 from fastapi.testclient import TestClient
-from gallery_dl.extractor.twitter import TwitterMediaExtractor
+from gallery_dl.extractor.twitter import TwitterMediaExtractor, TwitterTweetExtractor
 from PIL import Image
 
 from server.app import credentials, engine, queue, scheduler, sites, storage
 from server.app.db import Store
 from server.app.main import create_app
 from server.app.models import Entry, Fault, bounds
-from server.app.worker import Job, execute
+from server.app.worker import Job, SpeedWindow, execute
 
 PROJECT = "https://www.artstation.com/artwork/Abc"
 PROFILE = "https://x.com/example/media"
@@ -418,6 +418,65 @@ class Backend(unittest.TestCase):
         self.assertEqual(self.info(a)["reason"], "user")
         self.assertEqual(self.info(b)["reason"], "credential_required")
 
+    def test_auto_uses_local_credential_and_public_never_reads_it(self):
+        post = "https://x.com/name/status/100"
+        self.assertEqual(self.info(self.add("before", post))["auth"], "public")
+        self.cookie()
+        with patch.object(credentials, "load", wraps=credentials.load) as load:
+            rows = self.api.post(
+                "/api/resolve",
+                json={
+                    "items": [
+                        {"url": post},
+                        {"url": PROFILE, "auth": "auto"},
+                        {"url": PROJECT},
+                    ]
+                },
+            ).json()["results"]
+            self.assertEqual([row["auth"] for row in rows], ["cookie", "cookie", "public"])
+            load.assert_called_once()
+        with patch.object(credentials, "load", side_effect=AssertionError):
+            public = self.add("explicit", post, auth="public")
+        with self.store.connection() as db:
+            row = db.execute("SELECT revision,scope FROM tasks WHERE id=?", (public,)).fetchone()
+            self.assertEqual(tuple(row), (None, None))
+        auto = self.add("auto", post)
+        self.assertEqual(self.info(auto)["auth"], "cookie")
+        self.assertEqual(self.api.get("/api/system/status").json()["site_counts"], {"x": 3})
+        self.api.delete("/api/cookies/x?confirm_count=1").raise_for_status()
+        self.assertEqual(self.info(auto)["reason"], "credential_required")
+        self.assertEqual(self.info(public)["status"], "pending")
+        self.assertEqual(self.info(self.add("after", post, auth="auto"))["auth"], "public")
+
+    def test_auto_unusable_cookie_does_not_silently_authorize(self):
+        def preview():
+            rows = self.api.post(
+                "/api/resolve",
+                json={
+                    "items": [
+                        {"url": "https://x.com/name/status/100"},
+                        {"url": PROFILE},
+                        {"url": PROFILE, "auth": "public"},
+                        {"url": "https://x.com/other", "auth": "cookie"},
+                    ]
+                },
+            ).json()["results"]
+            self.assertEqual(rows[0]["auth"], "public")
+            self.assertEqual(rows[1]["reason"], "credential_required")
+            self.assertEqual(rows[2]["error"], "cookie_required")
+            self.assertEqual(rows[3]["reason"], "credential_required")
+
+        self.api.post("/api/cookies/import?site=x", content=JAR.splitlines()[1]).raise_for_status()
+        preview()  # missing a required token
+        expiry = int(time.time()) + 60
+        jar = JAR.replace(b"\t0\t", f"\t{expiry}\t".encode())
+        self.api.post("/api/cookies/import?site=x&confirm_count=0", content=jar).raise_for_status()
+        with patch("server.app.credentials.time.time", return_value=expiry + 1):
+            preview()
+        with self.store.connection(True) as db:
+            db.execute("UPDATE site_credentials SET invalid=1")
+        preview()
+
     def test_account_range_uses_original_scope_media_and_root(self):
         self.cookie()
         self.add(url=PROFILE, media=["photo"])
@@ -481,6 +540,173 @@ class Backend(unittest.TestCase):
         self.assertEqual(self.api.delete("/api/cookies/x?confirm_count=1").status_code, 200)
         self.assertEqual(self.act(tid, "resume").status_code, 409)
 
+    def test_inline_fallback_cleans_partial_without_restarting_gallery(self):
+        tid = self.add()
+        first, second = asset(1), replace(asset(2, ordinal=2), urls=("first", "second", "third"))
+        visits = []
+        partial = storage.stage(self.store, tid, "gallery") / ".item.part"
+
+        class Cut(io.BytesIO):
+            def read1(self, amount):
+                if self.tell():
+                    raise requests.packages.urllib3.exceptions.ProtocolError("synthetic")
+                return super().read1(3)
+
+        class Broken(Source):
+            def open(self, item):
+                (url,) = item.urls
+                visits.append(url)
+                if partial.exists():
+                    raise AssertionError("stale partial file")
+                result = response(png())
+                if url == "first":
+                    result.raw = Cut(png())
+                if url == "second":
+                    result.headers["Content-Length"] = "5000"
+                return result
+
+        info = self.run_job(Broken(first, second))
+        self.assertEqual(visits, [first.urls[0], "first", "second", "third"])
+        self.assertEqual(info["counts"], {"published": 2})
+        self.assertEqual([r["retries"] for r in info["items"]], [0, 2])
+        self.assertEqual(info["retries"], 0)
+        self.assertEqual(self.api.get("/api/system/status").json()["cooldowns"], {})
+        self.assertEqual(info["received"], len(png()) * 3 + 3)
+        self.assertEqual(
+            (self.store.root / info["paths"][0] / "0002_111_2.png").read_bytes(), png()
+        )
+
+    def test_inline_failure_shares_budget_with_scheduler(self):
+        tid = self.add()
+        source = Source(asset(1))
+        with patch.object(source, "open", side_effect=Fault("network")) as failed:
+            execute(self.store, *queue.claim(self.store), source)
+            info = self.info(tid)
+            self.assertEqual(failed.call_count, 3)
+            self.assertEqual((info["status"], info["items"][0]["retries"]), ("cooling_down", 3))
+            self.assertEqual(info["retries"], 1)
+            with self.store.connection(True) as db:
+                db.execute("DELETE FROM site_limits")
+                db.execute("UPDATE tasks SET next_run=0")
+            execute(self.store, *queue.claim(self.store), source)
+            self.assertEqual(failed.call_count, 4)
+            self.assertEqual(self.info(tid)["status"], "failed")
+            self.assertFalse((self.store.root / ".staging" / tid / "gallery/.item.part").exists())
+
+    def test_inline_disabled_blocked_or_deferred(self):
+        for n, (code, wait) in enumerate(
+            (
+                ("access_denied", 0),
+                ("credential_invalid", 0),
+                ("tls_error", 0),
+                ("blocked_destination", 0),
+                ("rate_limited", 600),
+                ("network", 700),
+                ("network", 0),
+            )
+        ):
+            with self.subTest(code=code, wait=wait):
+                if code == "network" and not wait:
+                    self.configure(max_auto_retries=0)
+                tid = self.add(str(n))
+                source = Source(replace(asset(1), urls=("a", "b")))
+                with patch.object(source, "open", side_effect=Fault(code, wait=wait)) as failed:
+                    execute(self.store, *queue.claim(self.store), source)
+                failed.assert_called_once()
+                self.assertEqual(self.info(tid)["reason"], code)
+                if wait:
+                    self.assertGreater(self.info(tid)["next_run"], time.time() + wait - 5)
+                with self.store.connection(True) as db:
+                    db.execute("DELETE FROM site_limits")
+
+    def test_pause_during_stream_failure_fences_fallback(self):
+        tid = self.add()
+        source = Source(replace(asset(1), urls=("a", "b")))
+
+        def stop(item):
+            self.act(tid, "pause").raise_for_status()
+            raise Fault("network")
+
+        with patch.object(source, "open", side_effect=stop) as failed:
+            execute(self.store, *queue.claim(self.store), source)
+        failed.assert_called_once()
+        self.assertEqual(self.info(tid)["reason"], "user")
+        self.assertEqual(self.api.get("/api/system/status").json()["cooldowns"], {})
+        self.assertEqual(self.info(tid)["items"][0]["retries"], 0)
+
+    def test_slow_stream_switches_without_waiting_for_read_buffer(self):
+        self.add()
+        clock = [100.0]
+
+        class Trickle(io.BytesIO):
+            def read1(self, amount):
+                clock[0] += 5
+                return super().read1(1)
+
+        source = Source(replace(asset(1), urls=("slow", "good")))
+        slow = response(png())
+        slow.raw = Trickle(png())
+        with (
+            patch.object(source, "open", side_effect=[slow, response(png())]) as send,
+            patch("server.app.worker.time") as timer,
+        ):
+            timer.monotonic.side_effect = lambda: clock[0]
+            timer.time.side_effect = time.time
+            info = self.run_job(source)
+        self.assertEqual(clock[0], 120.0)
+        self.assertTrue(slow.raw.closed)
+        self.assertEqual([c.args[0].urls for c in send.call_args_list], [("slow",), ("good",)])
+        self.assertEqual(info["counts"], {"published": 1})
+
+    def test_managed_refresh_hook_on_missing_asset(self):
+        tid = self.add()
+        original = "https://cdna.artstation.com/file.png"
+        fresh = "https://cdnb.artstation.com/new.png?signature=synthetic"
+        seen = []
+
+        def refresh(extr, item):
+            self.assertIsInstance(extr.session.adapters["https://"], engine.Adapter)
+            self.assertEqual(item.key, "1")
+            return (fresh,)
+
+        def fake(adapter, request, **options):
+            if "/projects/" in request.url:
+                return response(
+                    {
+                        "title": "中文作品",
+                        "user": {"username": "demo"},
+                        "description": "title",
+                        "created_at": "2023-03-05T12:01:00Z",
+                        "assets": [
+                            {
+                                "id": n,
+                                "has_image": True,
+                                "has_embedded_player": False,
+                                "image_url": original,
+                            }
+                            for n in (1, 2)
+                        ],
+                    }
+                )
+            if "/users/" in request.url:
+                return response({"username": "demo"})
+            self.assertEqual(self.info(tid)["expected_items"], 2)
+            self.assertNotIn("Cookie", request.headers)
+            seen.append(request.url.split("?")[0])
+            return response(b"", 404) if len(seen) == 1 else response(png())
+
+        site = replace(sites.get("artstation"), refresh_item=refresh)
+        with (
+            patch.object(sites, "REGISTRY", sites.registry(site)),
+            patch.object(requests.adapters.HTTPAdapter, "send", fake),
+        ):
+            result = self.run_job()
+        self.assertEqual(seen, [original, fresh.split("?")[0], original])
+        self.assertEqual(result["paths"], ["galleries/artstation/中文作品"])
+        self.assertEqual(result["counts"], {"published": 2})
+        self.assertNotIn("signature", str(result))
+        self.assertNotIn("signature", self.api.get(f"/api/tasks/{tid}/logs").text)
+
     def test_site_cooldown_retry_and_bulk(self):
         self.configure(max_auto_retries=1)
         one = self.add()
@@ -524,8 +750,8 @@ class Backend(unittest.TestCase):
     def test_real_artstation_extractor(self):
         raw = b".artstation.com\tTRUE\t/\tTRUE\t0\tfixture\tlocal-only"
         self.api.post("/api/cookies/import?site=artstation", content=raw)
-        self.add()
-        self.add("with-cookie", auth="cookie")
+        self.add(auth="public")
+        self.add("with-cookie")
 
         def fake(adapter, request, **options):
             if "/projects/" in request.url:
@@ -602,7 +828,178 @@ class Backend(unittest.TestCase):
         ):
             info = self.run_job()
         self.assertEqual(info["items"][0]["item"], "123_987")
-        self.assertEqual(info["paths"], ["galleries/x/77/123"])
+        self.assertEqual(info["paths"], ["galleries/x/example/20220101_123_01_987.png"])
+        self.assertIsNone(info["expected_items"])
+
+    def test_single_post_filtered_total_before_download_and_readable_name(self):
+        tid = self.add(url="https://x.com/Example/status/123", media=["photo"], output_format="zip")
+        post = {
+            "id_str": "123",
+            "extended_entities": {
+                "media": [
+                    {
+                        "id_str": "111",
+                        "type": "video",
+                        "original_info": {},
+                        "video_info": {"variants": [{"url": "https://video.twimg.com/clip.mp4"}]},
+                    },
+                    {
+                        "id_str": "222",
+                        "type": "photo",
+                        "original_info": {},
+                        "media_url_https": "https://pbs.twimg.com/media/image.jpg",
+                    },
+                ]
+            },
+        }
+
+        def media(adapter, request, **options):
+            self.assertIn("pbs.twimg.com", request.url)
+            self.assertEqual(self.info(tid)["expected_items"], 1)
+            self.assertEqual(self.api.get("/api/tasks").json()["items"][0]["expected_items"], 1)
+            return response(png())
+
+        with (
+            patch.object(TwitterTweetExtractor, "tweets", return_value=iter([post])),
+            patch.object(
+                TwitterTweetExtractor,
+                "_transform_tweet",
+                return_value={
+                    "tweet_id": 123,
+                    "author": {"id": 77},
+                    "date": datetime(2026, 1, 3, tzinfo=UTC),
+                },
+            ),
+            patch.object(requests.adapters.HTTPAdapter, "send", media),
+        ):
+            info = self.run_job()
+        self.assertEqual(info["paths"], ["galleries/x/example_20260103_123.zip"])
+        self.assertEqual(info["counts"], {"published": 1})
+
+    def test_flat_files_stable_directory_and_reassigned_handle(self):
+        self.cookie()
+        self.add(url=PROFILE, target_subdir="相册")
+        parent = self.store.root / "galleries/相册/x/example"
+        parent.mkdir(parents=True)
+        original = parent / "19700101_111_01_1.png"
+        original.write_bytes(b"existing")
+        items = [asset(1), asset(2, ordinal=2), asset(3, 222, 86400)]
+        result = self.run_job(Source(*items))
+        names = ["19700101_111_01_1 (2).png", "19700101_111_02_2.png", "19700102_222_01_3.png"]
+        self.assertEqual(result["paths"], [f"galleries/相册/x/example/{name}" for name in names])
+        self.assertEqual([row["name"] for row in result["items"]], names)
+        self.assertEqual(original.read_bytes(), b"existing")
+        self.assertTrue(all(path.is_file() for path in parent.iterdir()))
+        self.add("renamed", "https://x.com/newname", target_subdir="相册", media=["photo"])
+        again = self.run_job(Source(*items, asset(4, 333)))
+        self.assertEqual(again["counts"], {"published": 1, "skipped": 3})
+        self.assertEqual(again["paths"], ["galleries/相册/x/example/19700101_333_01_4.png"])
+        self.add("new-author", PROFILE, target_subdir="相册")
+        other = Source(replace(asset(1), author="88"))
+        other.author = "88"
+        result = self.run_job(other)
+        self.assertEqual(result["paths"], ["galleries/相册/x/example (88)/19700101_111_01_1.png"])
+        self.assertEqual({a["dir_name"] for a in self.accounts()}, {"example", "example (88)"})
+
+    def test_flat_publication_competing_writer_after_intent(self):
+        self.cookie()
+        tid = self.add(url=PROFILE)
+        rename = storage.rename_exclusive
+        loser = self.store.root / "galleries/x/example/19700101_111_01_1.png"
+
+        def compete(source, path):
+            if path == loser:
+                path.write_bytes(b"competing writer")
+            rename(source, path)
+
+        with patch.object(storage, "rename_exclusive", compete):
+            result = self.run_job(Source(asset(1)))
+        self.assertEqual(loser.read_bytes(), b"competing writer")
+        self.assertEqual(result["paths"], ["galleries/x/example/19700101_111_01_1 (2).png"])
+        with self.store.connection() as db:
+            rows = db.execute("SELECT path,state FROM publications WHERE task=?", (tid,))
+            self.assertEqual([tuple(row) for row in rows], [(result["paths"][0], "done")])
+
+    def test_flat_reconcile_before_and_after_rename_and_mid_post_failure(self):
+        self.cookie()
+        tid = self.add(url=PROFILE)
+        items = asset(1), asset(2, ordinal=2)
+        with (
+            patch.object(storage, "rename_exclusive", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            self.run_job(Source(*items))
+        self.assertEqual(self.info(tid)["counts"], {"verified": 1})
+        scheduler.startup(self.store)
+        source = Source(*items)
+        with (
+            patch.object(storage, "confirm", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            self.run_job(source)
+        self.assertEqual(source.opened, [])
+        self.assertEqual(self.info(tid)["paths"], [])
+        scheduler.startup(self.store)
+        self.assertEqual(self.info(tid)["counts"], {"published": 1})
+        self.assertIsNone(self.accounts()[0]["last_success_until"])
+        source = Source(*items)
+        result = self.run_job(source)
+        self.assertEqual(source.opened, ["111_2"])
+        self.assertEqual(result["counts"], {"published": 2})
+        self.assertEqual(len(result["paths"]), 2)
+        with self.store.connection() as db:
+            saved = [r[0] for r in db.execute("SELECT path FROM saved_media ORDER BY item")]
+        self.assertEqual(saved, result["paths"])
+        self.assertTrue(all((self.store.root / p).read_bytes() == png() for p in saved))
+
+    def test_flat_reconcile_rejects_changed_destination(self):
+        self.cookie()
+        tid = self.add(url=PROFILE)
+        with (
+            patch.object(storage, "confirm", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            self.run_job(Source(asset(1)))
+        path = self.store.root / "galleries/x/example/19700101_111_01_1.png"
+        path.write_bytes(b"x" * len(png()))
+        scheduler.startup(self.store)
+        self.assertEqual(self.info(tid)["reason"], "check_publication")
+        self.assertIsNone(self.accounts()[0]["last_success_until"])
+        self.assertEqual(self.info(tid)["paths"], [])
+
+    def test_pre_upgrade_post_intent_and_saved_media_remain_usable(self):
+        self.cookie()
+        tid = self.add(url=PROFILE)
+        job = Job(self.store, *queue.claim(self.store))
+        with (
+            patch.object(storage, "publish_media", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            job.run(Source(asset(1)))
+        # Reproduce the old rename-before-confirmation crash, without a new-format marker.
+        folder = storage.stage(self.store, tid, "111")
+        relative = "galleries/x/77/111"
+        path = self.store.root / relative
+        path.parent.mkdir(parents=True)
+        storage.rename_exclusive(folder, path)
+        with self.store.connection(True) as db:
+            row = db.execute(
+                "SELECT item,name,size,hash FROM task_items WHERE task=?", (tid,)
+            ).fetchone()
+            manifest = {"author": "77", "inode": path.stat().st_ino, "files": [dict(row)]}
+            db.execute("UPDATE account_sources SET dir_name=NULL")
+            db.execute(
+                "INSERT INTO publications VALUES(?, '111', ?, ?, 'intent')",
+                (tid, relative, json.dumps(manifest)),
+            )
+        scheduler.startup(self.store)
+        again = Source(asset(1), asset(2, 222))
+        result = self.run_job(again)
+        self.assertEqual(again.opened, ["222_2"])
+        self.assertEqual(result["paths"], [relative, "galleries/x/example/19700101_222_01_2.png"])
+        self.assertEqual((path / "0001_111_1.png").read_bytes(), png())
+        self.add("again", PROFILE)
+        self.assertEqual(self.run_job(Source(*again.items))["counts"], {"skipped": 2})
 
     def test_pack_no_overwrite(self):
         for n, fmt in enumerate(("zip", "cbz", "folder", "folder")):
@@ -655,7 +1052,7 @@ class Backend(unittest.TestCase):
             db.execute("DELETE FROM site_limits")
         src = Source(asset(4, 222, since), asset(5, 223, since), asset(9, 224, until), asset(1))
         self.run_job(src)
-        self.assertEqual(src.opened, [])  # previously verified, still staged
+        self.assertEqual(src.opened, [])  # published before the interrupted scan
         self.assertEqual(self.info(token[0])["counts"], {"published": 2})
         self.assertEqual(self.accounts()[0]["last_success_until"], until)
         self.add("second", None, account_id=aid, mode="incremental")
@@ -675,12 +1072,14 @@ class Backend(unittest.TestCase):
         self.assertEqual(self.accounts()[0]["last_success_until"], check)
         self.api.post(f"/api/gallery/accounts/{aid}/reset", json={"confirm": True})
         self.assertIsNone(self.accounts()[0]["last_success_until"])
-        self.assertTrue((self.store.root / "galleries/x/77/111").is_dir())
+        self.assertTrue((self.store.root / "galleries/x/example/19700101_111_01_1.png").is_file())
 
     def test_child_runs_offline_and_stops_invalid_credential(self):
-        self.api.post("/api/cookies/import?site=x", content=JAR.splitlines(keepends=True)[1])
+        self.cookie()
         tid = self.add(url=PROFILE)
         token = queue.claim(self.store)
+        # Simulate an unusable revision after admission. Execution must revalidate it.
+        next(self.store.cookies.glob("*.txt")).write_bytes(JAR.splitlines(keepends=True)[1])
         with (self.store.config / "instance.lock").open() as lock:
             asyncio.run(
                 asyncio.wait_for(scheduler.child(self.store, lock, asyncio.Event(), token), 10)
@@ -816,6 +1215,7 @@ class Backend(unittest.TestCase):
             result = self.info(tid)
             self.assertEqual(result["status"], "cooling_down")
             self.assertEqual(result["counts"], {"verified": 1})
+            self.assertIsNone(result["expected_items"])  # project count != media count
             self.assertFalse(result["paths"])
             self.act(tid, "retry")
             with self.store.connection(True) as db:
@@ -824,6 +1224,7 @@ class Backend(unittest.TestCase):
             result = self.run_job()
             self.assertEqual(result["counts"], {"published": 2})
             self.assertEqual(result["pages"], 2)
+            self.assertEqual(result["expected_items"], 2)
 
     def test_task_rows_statuses_and_global_badges(self):
         a = self.add(url=PROJECT + "?token=redact#private")
@@ -891,7 +1292,7 @@ class Backend(unittest.TestCase):
         self.assertTrue(self.api.post("/api/cookies/import?site=x", content=raw).is_success)
         other = self.add("other", "https://x.com/another")
         self.act(other, "pause")
-        self.add("public", "https://x.com/another/status/1234")
+        self.add("public", "https://x.com/another/status/1234", auth="public")
         self.add("queued", "https://x.com/third")
         self.api.post("/api/cookies/x/check")
         summary = self.api.get("/api/cookies").json()[0]
@@ -1032,6 +1433,24 @@ class WebContract(unittest.TestCase):
                 self.assertEqual(r.status_code, 404)
                 self.assertIn("application/json", r.headers["content-type"])
 
+    def test_011_columns_added_once_without_replacing_old_rows(self):
+        with self.store.owner(), self.store.connection(True) as db:
+            db.execute("ALTER TABLE account_sources DROP COLUMN dir_name")
+            db.execute("ALTER TABLE tasks DROP COLUMN expected_items")
+            db.execute("INSERT INTO account_sources(author,handle) VALUES('88','example')")
+            db.execute("INSERT INTO tasks(id,url) VALUES('old',?)", (PROJECT,))
+        for _ in range(2):
+            with self.store.owner(), self.store.connection() as db:
+                self.assertEqual(
+                    tuple(db.execute("SELECT url,expected_items FROM tasks").fetchone()),
+                    (PROJECT, None),
+                )
+                self.assertEqual(
+                    tuple(db.execute("SELECT handle,dir_name FROM account_sources").fetchone()),
+                    ("example", None),
+                )
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
     def test_previous_db_upgrades_in_place(self):
         self.store.cookies.mkdir(mode=0o700)
         revision = "f" * 32
@@ -1052,6 +1471,20 @@ class WebContract(unittest.TestCase):
 
 
 class Boundaries(unittest.TestCase):
+    def test_slow_window_forgets_bursts_and_resets_on_low_cap(self):
+        window = SpeedWindow()
+        window.observe(1, 2**20, 0)
+        for _ in range(19):
+            window.observe(1, 512, 0)
+        with self.assertRaisesRegex(Fault, "network"):
+            window.observe(1, 512, 0)
+        for _ in range(60):
+            window.observe(1, 500, 4000)
+        for _ in range(19):
+            window.observe(1, 512, 0)
+        with self.assertRaisesRegex(Fault, "network"):
+            window.observe(1, 512, 0)
+
     def test_destinations_and_cookie_scopes(self):
         for ip in (
             "127.0.0.1",

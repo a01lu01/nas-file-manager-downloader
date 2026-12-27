@@ -1,9 +1,10 @@
 """Built-in gallery-dl adapters. Network access stays with the common transport."""
 
+import json
 import re
 import time
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 
 from gallery_dl.extractor.message import Message
 
@@ -19,6 +20,10 @@ class MediaFile:
     kind: str
     ordinal: int
     urls: tuple[str, ...]
+
+    @property
+    def day(self):
+        return datetime.fromtimestamp(self.published, UTC).strftime("%Y%m%d")
 
 
 def numeric(value):
@@ -58,6 +63,8 @@ def artstation(gallery, extr):
     for kind, url, data in extr:
         if kind == Message.Directory:
             gallery.title = str(data.get("album", {}).get("title") or data["title"])
+            if not count and gallery.task["kind"] == "project":
+                gallery.job.expect_items(data.get("count"))
             require(
                 data["asset"].get("has_image") and not data["asset"].get("has_embedded_player"),
                 "unsupported_attachment",
@@ -79,6 +86,7 @@ def artstation(gallery, extr):
 
 def twitter(gallery, extr):
     account = gallery.task["kind"] == "account"
+    selected = json.loads(gallery.task["media"])
     original = extr._update_cursor
     seen = {gallery.job.cursor} if gallery.job.cursor else set()
 
@@ -98,6 +106,8 @@ def twitter(gallery, extr):
         result = extract(legacy, tweet)
         entities = legacy.get("extended_entities", {}).get("media", [])
         require(len(result) == len(entities), "missing_media")
+        if not account and result:
+            result[0]["nfm_count"] = sum(f["type"] in selected for f in result)
         for file, entity in zip(result, entities):
             file["nfm_id"] = numeric(entity.get("id_str") or entity["id"])
         return result
@@ -168,8 +178,7 @@ def twitter(gallery, extr):
             continue
         date = data["date"]
         when = (date if date.tzinfo else date.replace(tzinfo=UTC)).timestamp()
-        found = True
-        yield MediaFile(
+        item = MediaFile(
             post + "_" + data["nfm_id"],
             post,
             author,
@@ -178,6 +187,12 @@ def twitter(gallery, extr):
             int(data["num"]),
             (url,),
         )
+        if not account and not found:
+            gallery.title = f"{gallery.task['handle']}_{item.day}_{post}"
+            if data.get("nfm_count"):
+                gallery.job.expect_items(data["nfm_count"])
+        found = True
+        yield item
     if account:
         gallery.author = numeric(extr._user_obj["rest_id"])
         require(gallery.completed, "incomplete_scan")

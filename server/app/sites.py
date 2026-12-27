@@ -69,6 +69,8 @@ class Site:
     account_url: Callable[[str], str] | None = None
     identity: Callable | None = None
     prepare_session: Callable | None = None
+    # A live, managed extractor and a frozen item in, replacement URLs only out.
+    refresh_item: Callable[[object, extractors.MediaFile], tuple[str, ...]] | None = None
     required_tokens: tuple[tuple[str, tuple[str, ...]], ...] = ()
     csrf_cookie: str | None = None
     login_redirect: str | None = None

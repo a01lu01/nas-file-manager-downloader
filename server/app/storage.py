@@ -13,6 +13,7 @@ from pathlib import Path
 from PIL import Image
 
 from .db import event, settings
+from .extractors import numeric
 from .integrity import sha256_file
 from .models import Fault, require
 
@@ -140,9 +141,39 @@ def pack(job, folder, path, items):
         os.fsync(file.fileno())
 
 
+def bind_directory(db, task, author):
+    """One physical directory per target and stable author, across scopes and filters."""
+    target = task["target"]
+    bound = db.execute(
+        "SELECT dir_name FROM account_sources WHERE author=? AND target=? AND dir_name IS NOT NULL LIMIT 1",
+        (author, target),
+    ).fetchone()
+    if bound:
+        name = bound["dir_name"]
+    else:
+        name = task["handle"]
+        require(re.fullmatch(r"[A-Za-z0-9_-]{1,60}", name), "invalid_identifier")
+        # Also reserve legacy numeric roots. Account handles can themselves be numbers.
+        taken = db.execute(
+            """SELECT 1 FROM account_sources WHERE target=? AND author<>?
+               AND (dir_name=? COLLATE NOCASE OR author=?) LIMIT 1""",
+            (target, author, name, name),
+        ).fetchone()
+        if taken:
+            name = f"{name} ({author})"
+    db.execute(
+        "UPDATE account_sources SET dir_name=? WHERE target=? AND author=? AND dir_name IS NULL",
+        (name, target, author),
+    )
+    return name
+
+
 def matches(path, manifest):
     if not path.exists() or path.stat().st_ino != manifest["inode"]:
         return False
+    if "stage_part" in manifest:
+        (row,) = manifest["files"]
+        return intact(path, row["size"], row["hash"])
     if "archive" in manifest:
         return intact(path, *manifest["archive"])
     return (
@@ -154,9 +185,10 @@ def matches(path, manifest):
 
 def confirm(db, task, part, relative, manifest):
     for row in manifest["files"]:
+        single = "stage_part" in manifest
         db.execute(
-            "UPDATE task_items SET state='published' WHERE task=? AND item=?",
-            (task["id"], row["item"]),
+            "UPDATE task_items SET state='published',name=? WHERE task=? AND item=?",
+            (Path(relative).name if single else row["name"], task["id"], row["item"]),
         )
         if task["kind"] == "account":
             db.execute(
@@ -165,7 +197,7 @@ def confirm(db, task, part, relative, manifest):
                     task["target"],
                     manifest["author"],
                     row["item"],
-                    str(Path(relative) / row["name"]),
+                    relative if single else str(Path(relative) / row["name"]),
                     row["hash"],
                     row["size"],
                 ),
@@ -182,9 +214,14 @@ def reconcile(store, tid):
             "SELECT * FROM publications WHERE task=? AND state='intent'", (tid,)
         ).fetchall()
     for row in rows:
-        source = artifact(store, tid, row["part"], task["output"])
         dest = safe(store, row["path"])
         manifest = json.loads(row["manifest"])
+        if "stage_part" in manifest:
+            staged = artifact(store, tid, manifest["stage_part"], "folder")
+            source = safe(store, staged / manifest["files"][0]["name"])
+        else:
+            # Includes 0.1.1 account publications, which moved a whole post directory.
+            source = artifact(store, tid, row["part"], task["output"])
         if source.exists() and source.stat().st_ino == manifest["inode"]:
             # Rename did not happen. A competing file is never ours.
             with store.connection(True) as db:
@@ -198,7 +235,27 @@ def reconcile(store, tid):
                 confirm(db, task, row["part"], row["path"], manifest)
 
 
-def publish(job, part, title, author=None):
+def publish_media(job, item, part):
+    """Move one verified file, leaving other staged files (including legacy posts) alone."""
+    task = job.task
+    with job.tx(False) as db:
+        row = db.execute(
+            """SELECT item,name,size,hash FROM task_items
+               WHERE task=? AND part=? AND item=? AND state='verified'""",
+            (job.tid, part, item.key),
+        ).fetchone()
+    require(row, "check_publication")
+    source = safe(job.store, artifact(job.store, job.tid, part, "folder") / row["name"])
+    require(intact(source, row["size"], row["hash"]), "source_changed")
+    parent = safe(job.store, Path("galleries") / task["target"] / task["site"] / job.dir_name, True)
+    media_id = numeric(item.key.removeprefix(part + "_"))
+    name = f"{item.day}_{part}_{item.ordinal:02d}_{media_id}"
+    manifest = {"files": [dict(row)], "author": job.author, "stage_part": part}
+    # Keep a distinct journal key from both old per-post entries and other files in the post.
+    publish_exclusive(job, "media:" + item.key, source, parent, name, source.suffix, manifest)
+
+
+def publish(job, part, title):
     task = job.task
     tid = task["id"]
     output = task["output"]
@@ -225,18 +282,21 @@ def publish(job, part, title, author=None):
     for row in items:
         require(intact(folder / row["name"], row["size"], row["hash"]), "source_changed")
     base = Path("galleries") / task["target"] / task["site"]
-    if author:
-        base /= author
     parent = safe(store, base, True)
     name = re.sub(r"[^\w .-]", "_", title)[:60].strip(" .") or "gallery"
     source = artifact(store, tid, part, output)
     suffix = ""
-    manifest = {"files": items, "author": author}
+    manifest = {"files": items, "author": None}
     if output != "folder":
         job.phase("packing")
         pack(job, folder, source, items)
         manifest["archive"] = [source.stat().st_size, sha256_file(source)]
         suffix = "." + output
+    publish_exclusive(job, part, source, parent, name, suffix, manifest)
+
+
+def publish_exclusive(job, part, source, parent, name, suffix, manifest):
+    store, task, tid = job.store, job.task, job.tid
     manifest["inode"] = source.stat().st_ino
     job.phase("publishing")
     if source.is_dir():
@@ -251,10 +311,13 @@ def publish(job, part, title, author=None):
             continue
         rel = str(path.relative_to(store.root))
         with job.tx() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO publications VALUES(?,?,?,?,'intent')",
+            recorded = db.execute(
+                """INSERT INTO publications VALUES(?,?,?,?,'intent')
+                   ON CONFLICT(task,part) DO UPDATE SET path=excluded.path, manifest=excluded.manifest
+                   WHERE publications.state='intent'""",
                 (tid, part, rel, json.dumps(manifest)),
             )
+            require(recorded.rowcount, "check_publication")
         try:
             with job.tx() as db:
                 check_disk(store, settings(db), task["target"])

@@ -1,4 +1,4 @@
-"""Private, immutable credential revisions. Only the worker reads their values."""
+"""Private credential revisions. Local checks and workers never return cookie values."""
 
 import json
 import math
@@ -61,9 +61,7 @@ def _validate_entry(allowed, domain, include_subdomains, path, name, value, expi
         "invalid_cookie_structure",
     )
     require(
-        _PATH_RE.fullmatch(path)
-        and _NAME_RE.fullmatch(name)
-        and _VALUE_RE.fullmatch(value),
+        _PATH_RE.fullmatch(path) and _NAME_RE.fullmatch(name) and _VALUE_RE.fullmatch(value),
         "invalid_cookie_chars",
     )
     return (normalized_domain, path, name, value, expiry)
@@ -171,6 +169,23 @@ def load(store, site, revision, *, as_of=None):
         return parse(site, path.read_bytes(), as_of=as_of)
     except (OSError, Fault):
         raise Fault("credential_unavailable") from None
+
+
+def usable(store, definition, revision):
+    """Local preflight only. Never infer a live login from an imported revision."""
+    try:
+        jar = load(store, definition.key, revision)
+    except Fault:
+        return False
+    for host, required in definition.required_tokens:
+        names = {
+            name
+            for domain, path, name, value, _ in jar
+            if path == "/" and value and domain in (host, "." + host)
+        }
+        if not names.issuperset(required):
+            return False
+    return True
 
 
 def replace(store, site, raw, confirm):

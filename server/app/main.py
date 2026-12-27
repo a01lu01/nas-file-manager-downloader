@@ -23,7 +23,7 @@ from .db import Store, settings, task_row
 from .models import Fault, Model, Settings, digest, require
 from .sites import SiteKey
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 ENGINE_VERSION = version("gallery-dl")
 STATUSES = (*queue.ACTIVE, "paused", *queue.TERMINAL)
 SESSION = "nfm_session"
@@ -102,6 +102,7 @@ def task_view(db, t):
             "retries",
             "next_run",
             "pages",
+            "expected_items",
             "speed",
             "received",
         )
@@ -145,6 +146,7 @@ def system(db, store):
         "version": VERSION,
         "engine_versions": {"gallery-dl": ENGINE_VERSION},
         "sites": [site.metadata() for site in sites.REGISTRY.values()],
+        "site_counts": dict(db.execute("SELECT site,count(*) FROM tasks GROUP BY site")),
         "channels": channels,
         "paused": bool(flags["global_pause"]),
         "free_bytes": free,
@@ -435,7 +437,7 @@ def create_app(store=None, run_scheduler=True, *, web_dist=web.DIST):
                     WHERE account_id IS NOT NULL AND status NOT IN ('completed','cancelled')
                     WINDOW source AS (PARTITION BY account_id,generation)
                 )
-                SELECT a.id,a.handle,a.author,a.target,a.media,a.checked AS last_success_until,
+                SELECT a.id,a.handle,a.author,a.target,a.dir_name,a.media,a.checked AS last_success_until,
                        coalesce(u.remaining,0) AS unfinished, u.id AS unfinished_task_id,
                        count(*) FILTER (WHERE i.state='published') AS saved,
                        count(*) FILTER (WHERE i.state='skipped') AS existing,
