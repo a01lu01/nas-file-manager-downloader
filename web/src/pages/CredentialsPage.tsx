@@ -39,7 +39,6 @@ interface ParsedImportState {
 export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
   const { lang, t, tCode } = useI18n();
   const sites = useSites().filter((s) => s.cookie_domains.length);
-  const [showAllSites, setShowAllSites] = useState(false);
   const [items, setItems] = useState<SiteCredentialSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -273,7 +272,7 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
         (m) => !m.oversized && parsedImport.selectedSites.includes(m.site)
       ).length
     : 0;
-  const cards = visibleSites(sites, showAllSites, [...bySite.keys()]);
+  const cards = visibleSites(sites, [...bySite.keys()]);
 
   return (
     <div className="tasks-page">
@@ -293,13 +292,6 @@ export function CredentialsPage({ galleryEnabled }: CredentialsPageProps) {
         </div>
       </div>
 
-      {sites.some((s) => !s.default_visible && !bySite.has(s.key)) ? (
-        <label className="add-check-label">
-          <input type="checkbox" checked={showAllSites}
-            onChange={(e) => setShowAllSites(e.target.checked)} />
-          {t('site.showAll')}
-        </label>
-      ) : null}
       <p className="muted">{t('cred.desc')}</p>
 
       <ErrorMessage message={error} onDismiss={() => setError(null)} />

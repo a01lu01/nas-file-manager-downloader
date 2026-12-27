@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useEffectEvent, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, KeyRound, RefreshCw } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import { useI18n } from '../i18n';
 import type { MediaKind, OutputFormat, SiteKey, TaskEntryInput } from '../types';
 import { useSites } from '../site-context';
+import { debouncedRequest } from '../utils/requests';
 import { optionalCookie, siteName, visibleSites } from '../utils/sites';
 import { formatTimestamp } from '../utils/format';
 import {
@@ -52,7 +53,9 @@ export function AddGalleryModal({
   // A lost receipt retries the same payload and keys, without another preflight.
   const [unconfirmed, setUnconfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [autoChecking, setAutoChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [autoCheck] = useState(() => debouncedRequest(300));
 
   // Bulk controls
   const [bulkTarget, setBulkTarget] = useState('');
@@ -65,7 +68,13 @@ export function AddGalleryModal({
 
   const lines = useMemo(() => parseLinks(rawText), [rawText]);
 
+  const cancelAutoCheck = () => {
+    autoCheck.cancel();
+    setAutoChecking(false);
+  };
+
   const resetAll = () => {
+    cancelAutoCheck();
     setStep('paste');
     setRawText('');
     setDrafts([]);
@@ -115,7 +124,13 @@ export function AddGalleryModal({
     }
   };
 
+  const markEdited = () => {
+    cancelAutoCheck();
+    setError(null);
+  };
+
   const runRecheck = async () => {
+    cancelAutoCheck();
     setBusy(true);
     setError(null);
     try {
@@ -128,10 +143,12 @@ export function AddGalleryModal({
   };
 
   const updateRow = (index: number, patch: Parameters<typeof editDraft>[1]) => {
+    markEdited();
     setDrafts((prev) => prev.map((r, i) => (i === index ? editDraft(r, patch) : r)));
   };
 
   const toggleRowMedia = (index: number, kind: MediaKind) => {
+    markEdited();
     setDrafts((prev) =>
       prev.map((r, i) => {
         if (i !== index) return r;
@@ -145,6 +162,7 @@ export function AddGalleryModal({
 
   const setSiteAuth = (site: SiteKey, useCookie: boolean) => {
     const definition = sites.find((s) => s.key === site);
+    markEdited();
     setDrafts((prev) =>
       prev.map((r) => {
         if (r.site !== site || !optionalCookie(definition, r.kind)) {
@@ -156,6 +174,7 @@ export function AddGalleryModal({
   };
 
   const applyBulkGeneral = () => {
+    markEdited();
     setDrafts((prev) =>
       prev.map((r) => {
         return editDraft(r, {
@@ -167,6 +186,7 @@ export function AddGalleryModal({
   };
 
   const applyBulkAccounts = () => {
+    markEdited();
     setDrafts((prev) =>
       prev.map((r) => {
         if (r.kind !== 'account' || !r.selectedAccount) return r;
@@ -213,21 +233,45 @@ export function AddGalleryModal({
   );
 
   const dirty = drafts.some((row) => row.dirty);
-  const submittableCount = drafts.filter(ready).length;
+  const submitCount = drafts.filter((r) => ready(r) || (r.dirty && r.kind)).length;
+
+  // The queue polls for site metadata. Read the latest catalog without restarting
+  // the debounce or overlapping a slow preflight on every poll.
+  const runAutoCheck = useEffectEvent(async (signal: AbortSignal) => {
+    setAutoChecking(true);
+    try {
+      const checked = await preflight(drafts, (entries) => api.resolve(entries, sites, signal));
+      if (!signal.aborted) setDrafts(checked);
+    } catch (err) {
+      if (!signal.aborted) {
+        setError(err instanceof ApiError ? tCode(err.code) : tCode('network_error'));
+      }
+    } finally {
+      if (!signal.aborted) setAutoChecking(false);
+    }
+  });
+
+  useEffect(() => {
+    if (!open || step !== 'review' || !dirty || unconfirmed || busy || error) return;
+    autoCheck.schedule((signal) => void runAutoCheck(signal));
+    return autoCheck.cancel;
+  }, [autoCheck, open, step, dirty, unconfirmed, busy, error, drafts]);
 
   const submitAll = async () => {
-    if (dirty || submittableCount === 0 || busy) return;
+    if (submitCount === 0 || busy) return;
+    cancelAutoCheck();
     setBusy(true);
     setError(null);
     try {
       const checked = unconfirmed ? drafts : await preflight(drafts, resolve);
       setDrafts(checked);
-      if (approvalChanged(drafts, checked)) {
+      const readyRows = checked.filter(ready);
+      if (!unconfirmed && (!readyRows.length || approvalChanged(drafts, checked))) {
         setError(t('add.approvalChanged'));
         return;
       }
       setUnconfirmed(true);
-      const resp = await api.submitTasks(checked.filter(ready).map(entryFor));
+      const resp = await api.submitTasks(readyRows.map(entryFor));
       setUnconfirmed(false);
       setReceiptBatchId(resp.batch_id);
       setReceiptRows(mergeReceipt(checked, resp.results));
@@ -286,7 +330,10 @@ export function AddGalleryModal({
             <button
               type="button"
               className="button"
-              onClick={() => setStep('paste')}
+              onClick={() => {
+                cancelAutoCheck();
+                setStep('paste');
+              }}
               disabled={busy || unconfirmed}
             >
               {t('add.backToEdit')}
@@ -297,16 +344,16 @@ export function AddGalleryModal({
               onClick={() => void runRecheck()}
               disabled={busy || unconfirmed}
             >
-              <RefreshCw size={14} className={busy ? 'spin' : undefined} aria-hidden="true" />
+              <RefreshCw size={14} className={busy || autoChecking ? 'spin' : undefined} aria-hidden="true" />
               {t('add.recheckBtn')}
             </button>
             <button
               type="button"
               className="primary"
               onClick={() => void submitAll()}
-              disabled={busy || dirty || submittableCount === 0}
+              disabled={busy || submitCount === 0}
             >
-              {busy ? t('add.submitting') : unconfirmed ? t('common.retrySubmission') : t('add.submitBtn', { count: submittableCount })}
+              {busy ? t('add.submitting') : unconfirmed ? t('common.retrySubmission') : t('add.submitBtn', { count: submitCount })}
             </button>
           </>
         ) : (
@@ -376,7 +423,13 @@ export function AddGalleryModal({
       {step === 'review' ? (
         <fieldset className="add-review" disabled={busy || unconfirmed}>
           <p className="muted" style={{ marginBottom: 12 }}>
-            {unconfirmed && !busy ? t('common.unknownReceipt') : dirty ? t('add.recheckNeeded') : t('add.reviewSummary', reviewStats)}
+            {unconfirmed && !busy
+              ? t('common.unknownReceipt')
+              : autoChecking || (dirty && !error)
+                ? t('add.checking')
+                : dirty
+                  ? t('add.recheckNeeded')
+                  : t('add.reviewSummary', reviewStats)}
           </p>
 
           <div className="add-bulk-box">
@@ -531,6 +584,7 @@ export function AddGalleryModal({
                           checked={row.selectedAccount}
                           onChange={(e) => {
                             const selectedAccount = e.target.checked;
+                            markEdited();
                             setDrafts((prev) => prev.map((item, i) =>
                               i === idx ? { ...item, selectedAccount } : item
                             ));
@@ -544,7 +598,9 @@ export function AddGalleryModal({
                         <span className="tasks-mini-tag">{t(`kind.${row.kind}`)}</span>
                       ) : null}
                       {row.dirty ? (
-                        <span className="status">{t('add.unchecked')}</span>
+                        <span className="status">
+                          {autoChecking || !error ? t('add.checkingShort') : t('add.unchecked')}
+                        </span>
                       ) : isErr ? (
                         <span className="status status-failed">{t('add.rowError')}</span>
                       ) : isWaiting ? (

@@ -121,6 +121,11 @@ export async function preflight(
 export function approvalChanged(before: DraftRow[], after: DraftRow[]) {
   return after.some((r, i) => {
     const prev = before[i].resolved;
+    // A user may correct one invalid row and submit before the debounce fires.
+    // That exception must never suppress a change to another row or a pause reason.
+    if (before[i].dirty && prev.error && r.resolved.status === 'pending' && !r.resolved.error) {
+      return false;
+    }
     return r.resolved.error !== prev.error || r.resolved.reason !== prev.reason ||
       r.resolved.status !== prev.status;
   });

@@ -25,8 +25,9 @@ test('site capabilities drive display, visibility, and authorization options', (
   assert.ok(!validSites([{ ...gallery, cookie_domains: [] }]));
   assert.ok(!validSites([{ ...gallery, cookie_required: ['account'] }]));
   assert.deepEqual(visibleSites(sites), [gallery]);
-  assert.deepEqual(visibleSites(sites, true), sites);
-  assert.deepEqual(visibleSites(sites, false, [hidden.key]), sites);
+  assert.deepEqual(visibleSites(sites, [hidden.key]), sites);
+  assert.deepEqual(visibleSites(sites, [], { another: 3 }), sites);
+  assert.deepEqual(visibleSites(sites, [], { another: 0, retired: 7 }), [gallery]);
   assert.equal(siteName(sites, 'another'), hidden.label);
   assert.equal(siteName(sites, 'legacy'), 'legacy');
   assert.ok(optionalCookie(gallery, 'project'));

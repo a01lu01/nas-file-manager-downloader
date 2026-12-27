@@ -43,6 +43,7 @@ type HistoryTab = 'tasks' | 'accounts';
 interface HistoryPageProps {
   initialBatchId?: string | null;
   galleryEnabled: boolean;
+  siteCounts?: Record<SiteKey, number>;
   onClearInitialBatch: () => void;
   onOpenDetail: (taskId: string) => void;
 }
@@ -70,6 +71,7 @@ const COMMON_TIMEZONES = [
 export function HistoryPage({
   initialBatchId,
   galleryEnabled,
+  siteCounts,
   onClearInitialBatch,
   onOpenDetail,
 }: HistoryPageProps) {
@@ -80,7 +82,6 @@ export function HistoryPage({
   const [keyword, setKeyword] = useState('');
   const [batchId, setBatchId] = useState(initialBatchId ?? '');
   const sites = useSites();
-  const [showAllSites, setShowAllSites] = useState(false);
   const [site, setSite] = useState<SiteKey>('');
   const [status, setStatus] = useState<TaskStatus | ''>('');
   const [sinceDate, setSinceDate] = useState('');
@@ -452,18 +453,11 @@ export function HistoryPage({
                 }}
               >
                 <option value="">{t('common.all')}</option>
-                {visibleSites(sites, showAllSites, [site]).map(({ key, label }) => (
+                {visibleSites(sites, [site, ...tasks.map((task) => task.site)], siteCounts).map(({ key, label }) => (
                   <option key={key} value={key}>{label}</option>
                 ))}
               </select>
             </label>
-            {sites.some((s) => !s.default_visible) ? (
-              <label className="add-check-label">
-                <input type="checkbox" checked={showAllSites}
-                  onChange={(e) => setShowAllSites(e.target.checked)} />
-                {t('site.showAll')}
-              </label>
-            ) : null}
 
             <label className="tasks-filter-field">
               <span>{t('history.filterStatus')}</span>

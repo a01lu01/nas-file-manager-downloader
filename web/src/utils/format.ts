@@ -146,6 +146,17 @@ export function summarizeCounts(counts: TaskCounts) {
   return { saved, verified, existing, failed, total };
 }
 
+export function taskProgress(task: Pick<TaskSummary, 'counts' | 'expected_items'>) {
+  const { saved, existing, verified, failed } = summarizeCounts(task.counts);
+  const downloaded = saved + verified;
+  const processed = downloaded + existing;
+  const n = task.expected_items;
+  const expected = n != null && Number.isSafeInteger(n) && n > 0 ? n : null;
+  // Rounding to the nearest percent can show 100% while files are still missing.
+  const pct = expected === null ? null : Math.min(100, Math.max(0, Math.floor(100 * processed / expected)));
+  return { saved, existing, failed, downloaded, expected, pct };
+}
+
 export function generateRequestKey(prefix = 'web'): string {
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'

@@ -5,8 +5,8 @@ import {
   accountRange, accountUpdates, approvalChanged, createDraft, editDraft, entryFor,
   matchDrafts, mergeReceipt, parseLinks, preflight, ready,
 } from '../web/src/utils/gallery.ts';
-import { bpsToInput, parseRateInput, summarizeCounts } from '../web/src/utils/format.ts';
-import { boundedPage, latestRequest } from '../web/src/utils/requests.ts';
+import { bpsToInput, parseRateInput, summarizeCounts, taskProgress } from '../web/src/utils/format.ts';
+import { boundedPage, debouncedRequest, latestRequest } from '../web/src/utils/requests.ts';
 
 const account = {
   row: 1, site: 'x', kind: 'account', status: 'pending', auth: 'cookie',
@@ -84,6 +84,60 @@ test('bulk edits never re-admit rejected rows, including duplicates, and preserv
   const corrected = editDraft(checked[1], { targetSubdir: 'Explicit' });
   const [valid] = await preflight([corrected], async () => ({ results: [project] }));
   assert.equal(ready(valid), true);
+});
+
+test('editing one row cannot approve a change to a different row or pause reason', () => {
+  const invalid = createDraft({ rawUrl: gallery, row: 1 },
+    { ...project, status: undefined, error: 'invalid_directory' }, '', 'folder');
+  const fixed = editDraft(invalid, { targetSubdir: 'Art' });
+  const accepted = { ...fixed, dirty: false, resolved: { ...project, target: 'Art' } };
+  const waiting = createDraft({ rawUrl: profile, row: 2 },
+    { ...account, status: 'paused', reason: 'system' }, '', 'folder');
+  const before = [fixed, waiting];
+  assert.equal(approvalChanged(before, [accepted, waiting]), false);
+  for (const resolved of [
+    account, { ...account, status: 'paused', reason: 'credential_required' },
+    { row: 2, error: 'invalid_range' },
+  ]) {
+    assert.equal(approvalChanged(before, [accepted, { ...waiting, resolved }]), true);
+  }
+});
+
+test('debounced edits cancel pending timers and late preflight responses', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sites = [{ key: project.site, kinds: [project.kind], media: project.media,
+    cookie_domains: ['www.artstation.com'], cookie_required: [] }];
+  const checks = debouncedRequest(300);
+  let release, pending;
+  const fetch = t.mock.method(globalThis, 'fetch', () => new Promise((done) => { release = done; }));
+  const run = (signal) => { pending = api.resolve([{ url: gallery }], sites, signal); };
+  checks.schedule(run);
+  t.mock.timers.tick(299);
+  checks.schedule(run);
+  t.mock.timers.tick(299);
+  assert.equal(fetch.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  assert.equal(fetch.mock.callCount(), 1);
+  checks.cancel();
+  assert.ok(fetch.mock.calls[0].arguments[1].signal.aborted);
+  release(json({ results: [project] }));
+  await assert.rejects(pending, { name: 'AbortError' });
+  checks.schedule(run);
+  checks.cancel();
+  t.mock.timers.tick(300);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('progress counts verified and published files once and keeps unknown totals indeterminate', () => {
+  const counts = { verified: 18, published: 4, skipped: 3, failed: 1 };
+  assert.deepEqual(taskProgress({ counts, expected_items: 50 }), {
+    saved: 4, downloaded: 22, existing: 3, failed: 1, expected: 50, pct: 50,
+  });
+  for (const expected_items of [undefined, null, 0, Infinity]) {
+    assert.equal(taskProgress({ counts, expected_items }).pct, null);
+  }
+  assert.equal(taskProgress({ counts: { verified: 249 }, expected_items: 250 }).pct, 99);
+  assert.equal(taskProgress({ counts: { published: 250 }, expected_items: 250 }).pct, 100);
 });
 
 test('account range uses the existing source, and retries reuse the original request keys', async (t) => {

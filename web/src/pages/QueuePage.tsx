@@ -262,18 +262,6 @@ export function QueuePage({
     <div className="tasks-page">
       <div className="page-heading">
         <h1>{t('queue.title')}</h1>
-        <div className="page-heading-actions">
-          <button
-            type="button"
-            className="primary"
-            onClick={onOpenAddModal}
-            disabled={!galleryEnabled}
-            title={!galleryEnabled ? t('queue.channelDisabledTitle') : undefined}
-          >
-            <Plus size={16} aria-hidden="true" />
-            <span>{t('queue.addGallery')}</span>
-          </button>
-        </div>
       </div>
 
       <ErrorMessage message={error} onDismiss={() => setError(null)} />
@@ -343,11 +331,11 @@ export function QueuePage({
         </div>
       ) : null}
 
-      <section className="tasks-hero" aria-label={t('queue.title')}>
+      <section className="tasks-hero" aria-label={t('queue.heroTitle')}>
         <div className="tasks-hero-intro">
           <div className="tasks-hero-heading">
             <Download size={18} aria-hidden="true" />
-            <h2>{t('queue.title')}</h2>
+            <h2>{t('queue.heroTitle')}</h2>
           </div>
           <p className="tasks-hero-desc">{t('queue.heroDesc')}</p>
           <div className="tasks-polling-meta">
@@ -422,7 +410,17 @@ export function QueuePage({
             </button>
           </div>
 
-          <div className="page-heading-actions">
+          <div className="tasks-hero-actions">
+            <button
+              type="button"
+              className="primary tasks-hero-cta"
+              onClick={onOpenAddModal}
+              disabled={!galleryEnabled}
+              title={!galleryEnabled ? t('queue.channelDisabledTitle') : undefined}
+            >
+              <Plus size={15} aria-hidden="true" />
+              <span>{t('queue.addGallery')}</span>
+            </button>
             {galleryEnabled ? (
               <button
                 type="button"

@@ -32,8 +32,12 @@ export function siteName(sites: readonly SiteInfo[], key: SiteKey) {
   return sites.find((site) => site.key === key)?.label ?? key;
 }
 
-export function visibleSites(sites: readonly SiteInfo[], showAll = false, keep: SiteKey[] = []) {
-  return sites.filter((s) => showAll || s.default_visible || keep.includes(s.key));
+export function visibleSites(
+  sites: readonly SiteInfo[],
+  keep: readonly SiteKey[] = [],
+  counts?: Record<SiteKey, number>,
+) {
+  return sites.filter((s) => s.default_visible || keep.includes(s.key) || (counts?.[s.key] ?? 0) > 0);
 }
 
 export function optionalCookie(site: SiteInfo | undefined, kind: TaskKind | undefined) {

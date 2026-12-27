@@ -229,8 +229,9 @@ export const api = {
     });
   },
 
-  resolve(items: TaskEntryInput[], sites: readonly SiteInfo[]) {
+  resolve(items: TaskEntryInput[], sites: readonly SiteInfo[], signal?: AbortSignal) {
     return request<SubmitResponse>('/resolve', {
+      signal,
       accept: (data) => validSubmission(data, items.length, sites ?? []),
       method: 'POST',
       body: { items },

@@ -197,16 +197,85 @@
   font-size: 12.5px;
 }
 
-/* Task progress & compact actions */
-.dl-progress-cell {
-  min-width: 170px;
-  display: grid;
-  gap: 5px;
+/* Hero actions */
+.tasks-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
 }
 
-.dl-progress-cell progress {
+.tasks-hero-cta {
+  min-height: 38px;
+  white-space: nowrap;
+}
+
+/* Task progress & compact actions */
+.dl-progress-cell {
+  min-width: 180px;
+  display: grid;
+  gap: 6px;
+}
+
+.dl-progress-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dl-progress-track {
+  position: relative;
+  flex: 1 1 auto;
   width: 100%;
-  accent-color: var(--brand);
+  height: 6px;
+  border-radius: 999px;
+  background: #e6e9f5;
+  overflow: hidden;
+}
+
+.dl-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--brand);
+  transition: width 0.25s ease;
+}
+
+.dl-progress-track.is-indeterminate .dl-progress-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 38%;
+  animation: dl-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes dl-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(360%);
+  }
+}
+
+.dl-progress-pct {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #555e71;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dl-progress-fill {
+    transition: none;
+  }
+  .dl-progress-track.is-indeterminate .dl-progress-fill {
+    animation: none;
+    width: 100%;
+    opacity: 0.45;
+  }
 }
 
 .dl-progress-text {
@@ -229,6 +298,12 @@
   min-height: 32px;
   padding: 5px 10px;
   font-size: 12.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dl-row-actions button svg {
+  flex-shrink: 0;
 }
 
 .dl-checkbox-cell {
@@ -265,7 +340,6 @@
 
 .modal-dialog .modal-actions button,
 .tasks-toolbar-actions button,
-.dl-row-actions button,
 .cred-actions button {
   max-width: 100%;
   white-space: normal;
@@ -683,14 +757,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 18px;
-  align-items: start;
-}
-
-.settings-column {
-  display: grid;
-  gap: 18px;
-  align-content: start;
-  min-width: 0;
+  align-items: stretch;
 }
 
 .settings-full {
@@ -709,6 +776,7 @@
   background: #fff;
   padding: 22px 24px;
   display: grid;
+  align-content: start;
   gap: 16px;
 }
 
@@ -830,6 +898,11 @@
   color: #e6e9f2;
 }
 
+:root[data-theme='dark'] .dl-progress-track {
+  background: #252c40;
+}
+
+:root[data-theme='dark'] .dl-progress-pct,
 :root[data-theme='dark'] .dl-metrics-row,
 :root[data-theme='dark'] .cred-meta-item span,
 :root[data-theme='dark'] .settings-field > span,
@@ -938,6 +1011,13 @@
   .page-heading {
     flex-wrap: wrap;
     gap: 12px;
+  }
+  .tasks-hero-actions {
+    justify-content: stretch;
+  }
+  .tasks-hero-cta,
+  .tasks-hero-actions .tasks-hero-refresh {
+    flex: 1 1 140px;
   }
   .dl-row-actions {
     justify-content: flex-start;

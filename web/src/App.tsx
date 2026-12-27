@@ -315,6 +315,7 @@ export function App() {
                 <HistoryPage
                   initialBatchId={historyBatchId}
                   galleryEnabled={galleryEnabled}
+                  siteCounts={systemStatus?.site_counts}
                   onClearInitialBatch={() => setHistoryBatchId(null)}
                   onOpenDetail={(id) => setDetailTaskId(id)}
                 />

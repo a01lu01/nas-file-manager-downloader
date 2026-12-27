@@ -76,6 +76,7 @@ export interface SystemStatus {
   download_limit_bps: number;
   bytes_per_second: number;
   cooldowns: Record<string, number>;
+  site_counts?: Record<SiteKey, number>;
 }
 
 export interface TaskCounts {
@@ -116,6 +117,7 @@ export interface TaskSummary {
   channel: 'gallery';
   engine: 'gallery-dl';
   media: MediaKind[];
+  expected_items?: number | null;
   counts: TaskCounts;
   paths: string[];
 }
@@ -201,6 +203,7 @@ export interface AccountSource {
   id: number;
   handle: string;
   author: string;
+  dir_name?: string | null;
   target: string;
   media: MediaKind[];
   last_success_until: number | null;
