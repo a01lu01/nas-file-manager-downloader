@@ -4,6 +4,8 @@
 
 首批范围见[画廊批量下载与账号更新](0.1.0-gallery-plan.md)，进程与数据模型见[首版技术架构](0.1.0-architecture.md)。
 
+[0.2.0 开发计划](0.2.0-plan.md)覆盖画廊扩站、文件直链和双通道调度。新站点按页面类型分别验收。[文件直链专项](0.2.0-files-plan.md)计划复用现有 HTTP 客户端实现单连接续传，本文中的 `aria2c` 多连接分片留待后续评估。
+
 NFM Downloader 是 NFM 品牌下的独立下载器。用户在 NAS 上运行一个 Docker 容器，按需启用画廊、视频、HTTP(S) 文件直链或 BT 下载，设置全局与各通道限速。收到 Web 入队回执后即可关闭电脑，NAS 继续工作。
 
 **下载器无需安装或接入 NFM App、NFM Server 或 NFM Media Worker。** Chrome／Edge 扩展是可选的快捷入口。下文覆盖完整产品构想，技术选型和配置值供讨论。
